@@ -107,8 +107,22 @@ never written.
 
 ## Benchmarks
 
+![bloodreq benchmarks vs curl, Python urllib, and Node.js fetch](docs/benchmarks.svg)
+
 Apple M5 (10 cores), macOS 27.2.1, release build. Each `bench` row is the median of three runs
 against `bloodreq demo` (a 37-byte JSON reply) over loopback.
+
+| Single HTTP GET (cold start → body) | Median | vs `bloodreq` |
+|---|---:|---:|
+| **`bloodreq`** (Blood) | **2.9 ms** | 1× |
+| `curl` (C) | 6.2 ms | 2.1× slower |
+| `python3` (`urllib`) | 45.7 ms | 15.6× slower |
+| `node` (`fetch`) | 96.8 ms | 33.1× slower |
+
+| Concurrent load (`16` connections, loopback) | Requests/s | vs `bloodreq` |
+|---|---:|---:|
+| **`bloodreq bench`** (Blood) | **91,095 req/s** | 1× |
+| `node` (`fetch`, 16 workers) | 16,621 req/s | 5.5× slower |
 
 | Connections | Requests/s | p50 | p95 | p99 |
 |---:|---:|---:|---:|---:|

@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 420" width="920" height="420" role="img" aria-label="bloodreq benchmarks vs curl, Python, and Node.js">
+  <style>
+    .bg { fill: #f6f4ee; }
+    .card { fill: #fbfaf6; stroke: #d8d3c8; stroke-width: 1; }
+    .title { font: 700 18px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #18181b; }
+    .subtitle { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #52525b; }
+    .panel-title { font: 700 13px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #18181b; }
+    .panel-sub { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #71717a; }
+    .label { font: 600 12px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #18181b; }
+    .label-muted { font: 500 12px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #3f3f46; }
+    .val-blood { font: 700 12px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #991b1b; }
+    .val { font: 600 12px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #3f3f46; }
+    .mult { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #71717a; }
+    .bar-blood { fill: #b91c1c; }
+    .bar-other { fill: #a1a1aa; }
+    .bar-other-2 { fill: #c4c4cc; }
+    .grid { stroke: #e7e3d9; stroke-width: 1; }
+    .foot { font: 400 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #52525b; }
+    .pill-bg { fill: #f1ede4; stroke: #d8d3c8; stroke-width: 1; }
+  </style>
+
+  <rect class="bg" x="0" y="0" width="920" height="420" rx="10"/>
+
+  <!-- Header -->
+  <text class="title" x="28" y="38">bloodreq (Blood) vs non-Blood HTTP tools</text>
+  <text class="subtitle" x="28" y="57">Apple M5 (macOS), loopback against bloodreq demo (37 B JSON). Medians of 25+ fresh runs.</text>
+
+  <!-- Left Panel: Cold Single GET -->
+  <rect class="card" x="28" y="76" width="424" height="252" rx="6"/>
+  <text class="panel-title" x="46" y="102">Single HTTP GET (cold start → body)</text>
+  <text class="panel-sub" x="46" y="119">Lower is better (ms)</text>
+
+  <line class="grid" x1="158" y1="136" x2="158" y2="298"/>
+  <line class="grid" x1="258" y1="136" x2="258" y2="298"/>
+  <line class="grid" x1="358" y1="136" x2="358" y2="298"/>
+
+  <!-- Scale: max 100ms -> 210px (2.1 px/ms) -->
+  <!-- bloodreq: 2.92 ms -> 6.1px -->
+  <text class="label" x="46" y="160">bloodreq</text>
+  <rect class="bar-blood" x="158" y="144" width="7" height="22" rx="2"/>
+  <text class="val-blood" x="172" y="160">2.9 ms</text>
+  <text class="mult" x="226" y="160">(Blood)</text>
+
+  <!-- curl: 6.19 ms -> 13px -->
+  <text class="label-muted" x="46" y="200">curl</text>
+  <rect class="bar-other" x="158" y="184" width="13" height="22" rx="2"/>
+  <text class="val" x="178" y="200">6.2 ms</text>
+  <text class="mult" x="232" y="200">2.1x slower</text>
+
+  <!-- python3 urllib: 45.69 ms -> 96px -->
+  <text class="label-muted" x="46" y="240">python3 urllib</text>
+  <rect class="bar-other" x="158" y="224" width="96" height="22" rx="2"/>
+  <text class="val" x="261" y="240">45.7 ms</text>
+  <text class="mult" x="322" y="240">15.6x slower</text>
+
+  <!-- node fetch: 96.79 ms -> 203px -->
+  <text class="label-muted" x="46" y="280">node fetch</text>
+  <rect class="bar-other-2" x="158" y="264" width="203" height="22" rx="2"/>
+  <text class="val" x="368" y="280">96.8 ms</text>
+  <text class="mult" x="368" y="296">33.1x slower</text>
+
+  <text class="panel-sub" x="154" y="315">0</text>
+  <text class="panel-sub" x="247" y="315">50 ms</text>
+  <text class="panel-sub" x="342" y="315">100 ms</text>
+
+  <!-- Right Panel: Concurrent Throughput -->
+  <rect class="card" x="468" y="76" width="424" height="252" rx="6"/>
+  <text class="panel-title" x="486" y="102">Concurrent HTTP throughput (loopback)</text>
+  <text class="panel-sub" x="486" y="119">Higher is better (requests / second)</text>
+
+  <line class="grid" x1="600" y1="136" x2="600" y2="298"/>
+  <line class="grid" x1="700" y1="136" x2="700" y2="298"/>
+  <line class="grid" x1="800" y1="136" x2="800" y2="298"/>
+
+  <!-- Scale: max 120,000 req/s -> 240px (2 px / 1000 req/s) -->
+  <!-- bloodreq 64c: 114,968 -> 230px -->
+  <text class="label" x="486" y="162">bloodreq 64c</text>
+  <rect class="bar-blood" x="600" y="146" width="230" height="24" rx="2"/>
+  <text class="val-blood" x="606" y="185">114,968 req/s  (p50 0.47 ms)</text>
+
+  <!-- bloodreq 16c: 91,095 -> 182px -->
+  <text class="label" x="486" y="218">bloodreq 16c</text>
+  <rect class="bar-blood" x="600" y="202" width="182" height="24" rx="2"/>
+  <text class="val-blood" x="789" y="218">91,095</text>
+  <text class="mult" x="789" y="233">5.5x Node</text>
+
+  <!-- node fetch 16c: 16,621 -> 33px -->
+  <text class="label-muted" x="486" y="274">node fetch 16c</text>
+  <rect class="bar-other" x="600" y="258" width="33" height="24" rx="2"/>
+  <text class="val" x="640" y="274">16,621 req/s</text>
+
+  <text class="panel-sub" x="596" y="315">0</text>
+  <text class="panel-sub" x="688" y="315">50k</text>
+  <text class="panel-sub" x="784" y="315">100k req/s</text>
+
+  <!-- Footer Summary Strip -->
+  <rect class="pill-bg" x="28" y="344" width="864" height="54" rx="6"/>
+  <text class="label" x="46" y="366">Footprint (no Electron, no runtime):</text>
+  <text class="foot" x="46" y="385">Binary: 3.19 MB   ·   CLI --version: 2.4 ms (vs node -v 67.8 ms)   ·   Web UI ready: 3.4 ms   ·   UI RAM: 4.2 MiB</text>
+</svg>
