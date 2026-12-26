@@ -1,0 +1,205 @@
+/// Tests for interpolation, formatting, curl export, URLs, request bytes and the command line.
+namespace bloodreq
+
+priv fn scope_of(pairs: Vec<Var>) -> Scope {
+    let s = Scope {}
+    s.add_all(pairs)
+    s
+}
+
+priv fn fill(text: str, s: Scope) -> str needs { std.sys.Clock, std.sys.Random } {
+    try { interpolate(text, s)? } catch { VarError { detail } => "error: $detail" }
+}
+
+test "interpolation: plain, spaced, nested and repeated" {
+    let s = scope_of([Var { name: "host", value: "http://x" }, Var { name: "base", value: "{{host}}/v1" }, Var { name: "id", value: "7" }])
+    provide { std.sys.Host } {
+        assert fill("{{base}}/u/{{ id }}?a={{id}}", s) == "http://x/v1/u/7?a=7"
+        assert fill("no variables {here}", s) == "no variables {here}"
+        assert fill("", s) == ""
+        assert fill("é{{id}}ü", s) == "é7ü"
+    }
+}
+
+test "interpolation: undefined and circular variables fail" {
+    let s = scope_of([Var { name: "a", value: "{{b}}" }, Var { name: "b", value: "{{a}}" }])
+    provide { std.sys.Host } {
+        assert fill("{{nope}}", s) == "error: undefined variable `nope`"
+        assert fill("{{a}}", s).starts_with("error: ")
+    }
+}
+
+test "interpolation: later variables win and .env is reachable by name" {
+    let s = Scope {}
+    s.add_env([Var { name: "k", value: "env" }])
+    s.add_all([Var { name: "k", value: "flag" }])
+    s.add_process([Var { name: "HOME", value: "/h" }])
+    provide { std.sys.Host } {
+        assert fill("{{k}}", s) == "flag"
+        assert fill("{{$$dotenv k}}", s) == "env"
+        assert fill("{{$$processEnv HOME}}", s) == "/h"
+    }
+}
+
+test "interpolation: dynamic values" {
+    let s = Scope {}
+    provide { std.sys.Host } {
+        let a = fill("{{$$guid}}", s)
+        assert a.len() == 36
+        assert a != fill("{{$$uuid}}", s)
+        assert (std.num.parse_u64(fill("{{$$timestamp}}", s)) ?? 0) > 1_700_000_000
+        for _ in 0..50 {
+            let n = std.num.parse_u64(fill("{{$$randomInt 5 8}}", s)) ?? 0
+            assert n >= 5 && n < 8
+        }
+        assert fill("{{$$nope}}", s).starts_with("error: unknown dynamic")
+    }
+}
+
+test "interpolation: an earlier response" {
+    let s = Scope {}
+    s.saved.insert("login", Saved { status: 200, headers: [Header { name: "Location", value: "/me" }], body: r#"{"token":"t1","user":{"id":3}}"# })
+    provide { std.sys.Host } {
+        assert fill("{{login.response.body.$$.token}}", s) == "t1"
+        assert fill("{{login.response.body.token}}", s) == "t1"
+        assert fill("{{login.response.body.$$.user.id}}", s) == "3"
+        assert fill("{{login.response.headers.location}}", s) == "/me"
+        assert fill("{{other.response.body.x}}", s).contains("hasn't run")
+        assert fill("{{login.response.body.$$.nope}}", s).starts_with("error: ")
+    }
+}
+
+test "resolve: every part of a request is filled in" {
+    let s = scope_of([Var { name: "v", value: "1" }])
+    let r = Req { method: "POST", url: "http://x/{{v}}", headers: [Header { name: "X-{{v}}", value: "{{v}}" }, Header { name: "Authorization", value: "Basic u:p" }], body: "[{{v}}]" }
+    provide { std.sys.Host } {
+        let out = resolve_request(r, s)?
+        assert out.url == "http://x/1"
+        assert out.body == "[1]"
+        assert header_get(out.headers, "X-1") == .Some("1")
+        assert header_get(out.headers, "Authorization") == .Some("Basic dTpw")
+    }
+}
+
+test "json: pretty printing keeps numbers, order and escapes" {
+    assert pretty_json(r#"{"b":1,"a":[1,2.50,{"c":null}],"e":{},"f":[]}"#) == .Some("{\n  \"b\": 1,\n  \"a\": [\n    1,\n    2.50,\n    {\n      \"c\": null\n    }\n  ],\n  \"e\": {},\n  \"f\": []\n}")
+    assert (pretty_json(r#"{"id":12345678901234567890}"#) ?? "").contains("12345678901234567890")
+    assert (pretty_json(r#"{"s":"a\"b\\ é"}"#) ?? "").contains(r#""a\"b\\ é""#)
+}
+
+test "json: text that isn't an object or array is left alone" {
+    assert pretty_json("hello") == .None
+    assert pretty_json("{bad") == .None
+    assert pretty_json("") == .None
+}
+
+test "json: colors only add escapes" {
+    let json = pretty_json(r#"{"a":"x","b":[true,1]}"#) ?? ""
+    assert paint_json(Paint {}, json) == json
+    assert paint_json(Paint { on: true }, json).len() > json.len()
+}
+
+test "format: units" {
+    assert ms_text(1_710_000) == "1.71 ms"
+    assert ms_text(323_000) == "0.323 ms"
+    assert bytes_text(0) == "0 B"
+    assert bytes_text(1023) == "1023 B"
+    assert bytes_text(1536).ends_with("KiB")
+}
+
+test "format: terminal control bytes from a server are neutralised" {
+    assert !printable("a\u{1b}[2Jb").contains("\u{1b}")
+    assert printable("tab\tline\n") == "tab\tline\n"
+}
+
+test "curl: quoting and methods" {
+    assert curl_command(Req { url: "http://x/a?b=c&d" }, false) == "curl 'http://x/a?b=c&d'"
+    assert curl_command(Req { url: "http://x/", method: "HEAD" }, true) == "curl -L -I http://x/"
+    let post = curl_command(Req { url: "http://x/", method: "POST", headers: [Header { name: "Content-Type", value: "application/json" }], body: "{\"a\":\"it's\"}" }, false)
+    assert post == "curl http://x/ \\\n  -H 'Content-Type: application/json' \\\n  --data-raw '{\"a\":\"it'\\''s\"}'"
+    assert curl_command(Req { url: "http://x/", method: "PUT", body: "a" }, false).contains("-X PUT")
+    assert shell_quote("$$(rm -rf /)") == "'$$(rm -rf /)'"
+    assert shell_quote("") == "''"
+}
+
+test "urls: shorthand" {
+    assert normalize_url("example.com/a") == "http://example.com/a"
+    assert normalize_url(":3000/x") == "http://localhost:3000/x"
+    assert normalize_url("https://x/") == "https://x/"
+    assert (try parse_target("ftp://x/")) is .Err(_)
+    assert (try parse_target("")) is .Err(_)
+}
+
+priv fn wire(method: str, url: str, headers: Vec<Header>, body: str) -> str {
+    try {
+        let b = request_bytes(method, parse_target(url)?, headers, std.bytes.of_str(body).view_of(), true)?
+        std.text.from_utf8_lossy(b.view_of())
+    } catch { NetError { detail, .. } => "error: $detail" }
+}
+
+test "request bytes" {
+    let text = wire("POST", "http://x:81/a?b=1", [Header { name: "X-A", value: "1" }], "hey")
+    assert text.starts_with("POST /a?b=1 HTTP/1.1\r\n")
+    assert text.contains("\r\nHost: x:81\r\n")
+    assert text.contains("\r\nX-A: 1\r\n")
+    assert text.contains("\r\nContent-Length: 3\r\n")
+    assert text.ends_with("\r\n\r\nhey")
+}
+
+test "request bytes: a newline can't smuggle in a header" {
+    assert wire("GET", "http://x/", [Header { name: "A", value: "b\r\nC: d" }], "").starts_with("error: ")
+    assert wire("GET", "http://x/", [Header { name: "A b", value: "c" }], "").starts_with("error: ")
+    assert wire("GE T", "http://x/", [], "").starts_with("error: ")
+}
+
+test "percentiles are nearest rank" {
+    let xs: Vec<u64> = []
+    for i in 1..101 { xs.push(i) }
+    assert percentile(xs, 500) == 50
+    assert percentile(xs, 950) == 95
+    assert percentile(xs, 990) == 99
+    assert percentile(xs, 1000) == 100
+    assert percentile([7], 500) == 7
+    assert percentile([], 500) == 0
+}
+
+test "arguments: a request" {
+    let a = parse_args(["POST", "http://x/", "-H", "A: b", "-d", "{}", "--json", "--curl", "--var", "k=v", "--env", ".env"])?
+    assert a.words == ["POST", "http://x/"]
+    assert a.headers == [Header { name: "A", value: "b" }]
+    assert a.data == .Some("{}")
+    assert a.json && a.curl && !a.raw
+    assert a.vars == [Var { name: "k", value: "v" }]
+    assert a.env == [".env"]
+}
+
+test "arguments: bench" {
+    let a = parse_args(["bench", "http://x/", "-n", "500", "-c", "8", "-X", "PUT"])?
+    assert a.count == 500
+    assert a.concurrency == 8
+    assert a.method == "PUT"
+}
+
+priv fn refused(argv: Vec<str>) -> bool {
+    match (try parse_args(argv)) {
+        .Ok(_) => false
+        .Err(e) => e.code == 2
+    }
+}
+
+test "arguments: mistakes exit 2" {
+    assert refused(["--bogus"])
+    assert refused(["GET", "http://x/", "-H"])
+    assert refused(["GET", "http://x/", "-H", "no colon"])
+    assert refused(["bench", "http://x/", "-n", "zero"])
+    assert refused(["bench", "http://x/", "-n", "0"])
+    assert refused(["ui", "--port", "70000"])
+}
+
+test "ui: only this machine's names are local" {
+    assert is_local_host("localhost:8765")
+    assert is_local_host("127.0.0.1")
+    assert !is_local_host("evil.example")
+    assert !is_local_host("localhost.evil.example:8765")
+    assert !is_local_host("")
+}

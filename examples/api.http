@@ -1,0 +1,83 @@
+# A tour of the .http format, running against bloodreq's own demo API.
+#
+#   bloodreq demo                      (in one terminal)
+#   bloodreq run examples/api.http     (in another)
+#
+# The file also opens in the VS Code REST Client and the JetBrains HTTP Client.
+
+@host = http://localhost:8766
+@json = application/json
+
+### Service is up
+# @assert status == 200
+# @assert json.ok == true
+# @assert time < 1000
+GET {{host}}/
+
+### Log in
+# @name login
+# @assert status == 200
+# @assert json.token exists
+# @capture token = json.token
+POST {{host}}/login
+Content-Type: {{json}}
+
+{
+  "user": "ada",
+  "password": "engine"
+}
+
+### Who am I, with the captured token
+# @assert json.user == "ada"
+# @assert json.roles contains "admin"
+GET {{host}}/me
+Authorization: Bearer {{token}}
+
+### The same, read straight from the login response
+# @assert status == 200
+GET {{host}}/me
+Authorization: Bearer {{login.response.body.$.token}}
+
+### Get a user
+GET {{host}}/users/42
+Accept: {{json}}
+
+> {%
+  client.test("user is right", function () {
+    client.assert(response.status === 200, "status");
+    client.assert(response.body.address.city === "Valencia", "city");
+  });
+%}
+
+### A missing user is a 404
+# @assert status == 404
+# @assert json.error contains "no such user"
+GET {{host}}/users/9999
+
+### Create an item
+# @assert status == 201
+# @assert json.name == "bolt"
+# @assert json.qty >= 3
+POST {{host}}/items
+Content-Type: {{json}}
+
+{ "name": "bolt", "qty": 3 }
+
+### GraphQL
+# @assert json.data.user.name == "Ada"
+GRAPHQL {{host}}/graphql
+
+query User($id: ID!) {
+  user(id: $id) { id name }
+}
+
+{ "id": 1 }
+
+### Redirects are reported, not followed
+# @assert status == 302
+# @assert header.Location == /users/1
+GET {{host}}/redirect
+
+### Delete an item
+# @assert status == 204
+DELETE {{host}}/items/7

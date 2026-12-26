@@ -1,0 +1,377 @@
+/// Tests over real loopback sockets: the client, the runner, the load tester and the UI's API,
+/// against the demo server and against servers that send exact bytes.
+namespace bloodreq
+
+/// Tells a forked server to stop.
+priv shareable service StopFlag {
+    fn stop();
+    fn stopped() -> bool;
+}
+
+priv layer StopFlagMem: StopFlag {
+    let flag: std.sync.Atomic<u8> = std.sync.Atomic.new<u8>(0)
+
+    fn stop() { flag.store(1, std.sync.Ordering.Release) }
+    fn stopped() -> bool { flag.load(std.sync.Ordering.Acquire) == 1 }
+}
+
+priv layer StopTicker: http.Ticker needs { StopFlag } {
+    fn on_tick(_now_ms: u64) -> http.TickAction { if StopFlag.stopped() { .Stop } else { .Continue } }
+}
+
+/// Runs `body` with the port of a running [[Demo]] server. The server has the forked task, so
+/// `body` stays on the test's own thread, where it may assert.
+@inline
+priv fn with_demo(body: u16 -> ()) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let listener = http.listen(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    provide { StopFlagMem } {
+        scope {
+            let serving = fork {
+                provide { Demo } { http.serve_on(listener, http.ServeOptions { tick_ms: .Some(5), drain_ms: 200 }, { _ => if StopFlag.stopped() { .Stop } else { .Continue } }) ?? () }
+            }
+            body(port)
+            StopFlag.stop()
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+}
+
+/// Runs `body` with the port of a server that answers each of `replies` on a connection of its
+/// own, then closes it.
+@inline
+priv fn with_replies(replies: Vec<str>, body: u16 -> ()) needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+    let listener = http.listen(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let server = fork {
+            for reply in replies {
+                let conn = std.sys.Net.accept(listener) ?? break
+                let rx = std.bytes.Bytes.new()
+                // Every test request ends with its blank line.
+                while !std.text.from_utf8_lossy(rx.view_of()).contains("\r\n\r\n") {
+                    if (std.sys.Net.recv_upto(conn, mut rx, 4096) ?? 0) == 0 { break }
+                }
+                std.sys.Net.send(conn, reply) ?? ()
+                std.sys.Net.close_quiet(move conn)
+            }
+        }
+        body(port)
+        std.tasks.Task.join_ok(move server)
+    }
+}
+
+/// `status body`, or `kind: detail` when the request failed.
+priv fn fetch(req: Req, options: SendOptions) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    try {
+        let r = send(req, options)?
+        "${r.status} ${r.text()}"
+    } catch { NetError { kind, detail } => "$kind: $detail" }
+}
+
+test "client: methods, headers and bodies reach a real server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_demo() { port =>
+            let at = "http://localhost:$port"
+            assert fetch(Req { url: "$at/users/3" }, SendOptions {}).starts_with("200 {\"id\":3,")
+            assert fetch(Req { method: "PUT", url: "$at/echo", body: "héllo" }, SendOptions {}) == "200 héllo"
+            assert fetch(Req { method: "HEAD", url: "$at/" }, SendOptions {}) == "200 "
+            assert fetch(Req { method: "DELETE", url: "$at/items/1" }, SendOptions {}) == "204 "
+            assert fetch(Req { url: "$at/status/503" }, SendOptions {}) == "503 {\"status\":503}"
+            assert fetch(Req { url: "$at/me", headers: [Header { name: "Authorization", value: "Bearer demo-token-42" }] }, SendOptions {}).starts_with("200 ")
+            assert fetch(Req { url: "$at/me" }, SendOptions {}).starts_with("401 ")
+        }?
+    }
+}
+
+test "client: a 1 MB body goes both ways" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_demo() { port =>
+            let big = "0123456789".repeat(100_000)
+            assert fetch(Req { method: "POST", url: "http://localhost:$port/echo", body: big.clone() }, SendOptions {}) == "200 $big"
+        }?
+    }
+}
+
+test "client: redirects are followed only when asked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_demo() { port =>
+            let r = Req { url: "http://localhost:$port/redirect" }
+            assert fetch(r, SendOptions {}) == "302 "
+            assert fetch(r, SendOptions { follow: true }).starts_with("200 {\"id\":1,")
+        }?
+    }
+}
+
+test "client: timing phases add up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_demo() { port =>
+            let ok = try {
+                let t = send(Req { url: "http://localhost:$port/" }, SendOptions {})?.timing
+                t.connect > 0 && t.ttfb > 0 && t.tls == 0 && t.dns + t.connect + t.ttfb <= t.total
+            } catch { NetError { .. } => false }
+            assert ok
+        }?
+    }
+}
+
+test "client: chunked, close-delimited and interim replies" {
+    let replies: Vec<str> = [
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;x=1\r\n world\r\n0\r\n\r\n"
+        "HTTP/1.1 200 OK\r\n\r\nuntil close"
+        "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok"
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_replies(replies) { port =>
+            let r = Req { url: "http://127.0.0.1:$port/" }
+            assert fetch(r, SendOptions {}) == "200 hello world"
+            assert fetch(r, SendOptions {}) == "200 until close"
+            assert fetch(r, SendOptions {}) == "201 ok"
+        }?
+    }
+}
+
+test "client: broken replies are errors, never short bodies" {
+    let replies: Vec<str> = [
+        "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort"
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel"
+        "not http at all\r\n\r\n"
+        ""
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_replies(replies) { port =>
+            for _ in 0..4 {
+                let got = fetch(Req { url: "http://127.0.0.1:$port/" }, SendOptions { timeout_ms: 5_000 })
+                assert !got.starts_with("200")
+                assert got.contains(": ")
+            }
+        }?
+    }
+}
+
+test "client: a silent server times out" {
+    provide { std.sys.Host } {
+        // Connections queue in the backlog; nobody ever answers them.
+        let listener = http.listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let start = std.sys.Clock.now()
+        let got = fetch(Req { url: "http://127.0.0.1:$port/" }, SendOptions { timeout_ms: 150 })
+        assert got.contains("timed out")
+        assert std.sys.Clock.now() - start < 3_000_000_000
+    }
+}
+
+test "client: nobody listening" {
+    provide { std.sys.Host } {
+        let listener = http.listen(0)?
+        let port = std.sys.Net.local_port(listener) ?? 1
+        std.sys.Net.close_quiet(move listener)
+        assert fetch(Req { url: "http://127.0.0.1:$port/" }, SendOptions {}).contains("connection refused")
+    }
+}
+
+test "client: credentials stay behind when a redirect leaves the origin" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_demo() { port =>
+            // Same machine, another port: a different origin. /me answers 401 without the token.
+            let ok = try {
+                with_replies(["HTTP/1.1 302 Found\r\nLocation: http://localhost:$port/me\r\nContent-Length: 0\r\n\r\n"]) { other =>
+                    let r = Req { url: "http://localhost:$other/", headers: [Header { name: "Authorization", value: "Bearer demo-token-42" }] }
+                    assert fetch(r, SendOptions { follow: true }).starts_with("401 ")
+                }?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            assert ok
+        }?
+    }
+}
+
+test "runner: examples/api.http passes against the demo server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let c = load_collection("examples/api.http")?
+        with_demo() { port =>
+            let s = Scope {}
+            s.add_all(c.vars)
+            s.set("host", "http://localhost:$port")
+            let seen: u64 = 0
+            let rows = run_collection(c, mut s, RunOptions {}) { _, _ => seen += 1 }
+            assert rows.len() == 10
+            assert seen == 10
+            for row in rows { assert row.error == "" && row.ok }
+        }?
+    }
+}
+
+test "runner: examples/shop.postman_collection.json passes against the demo server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let c = load_collection("examples/shop.postman_collection.json")?
+        with_demo() { port =>
+            let s = Scope {}
+            s.add_all(c.vars)
+            s.set("host", "http://localhost:$port")
+            let rows = run_collection(c, mut s, RunOptions {}) { _, _ => () }
+            assert rows.len() == 4
+            for row in rows { assert row.error == "" && row.ok }
+        }?
+    }
+}
+
+test "runner: failures, bail and filters" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let c = parse_http("### one\n# @assert status == 201\nGET {{host}}/\n\n### two\nGET {{host}}/status/500\n\n### three\nGET {{nope}}/\n\n### four\nGET {{host}}/\n")?
+        with_demo() { port =>
+            let s = Scope {}
+            s.set("host", "http://localhost:$port")
+            let all = run_collection(c, mut s, RunOptions {}) { _, _ => () }
+            assert all.len() == 4
+            assert !all[0].ok && all[0].checks[0].got == "200"
+            assert !all[1].ok
+            assert !all[2].ok && all[2].error.contains("undefined variable")
+            assert all[3].ok
+            assert (run_collection(c, mut s, RunOptions { bail: true }) { _, _ => () }).len() == 1
+            assert (run_collection(c, mut s, RunOptions { only: "four" }) { _, _ => () }).len() == 1
+        }?
+    }
+}
+
+test "bench: sends exactly n requests over c connections" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_demo() { port =>
+            let ok = try {
+                let r = bench(Req { url: "http://localhost:$port/" }, BenchOptions { requests: 500, concurrency: 8 })?
+                assert r.latencies.len() == 500
+                assert r.statuses == [StatusCount { status: 200, count: 500 }]
+                assert r.failed() == 0
+                assert r.connections >= 1 && r.connections <= 8
+                assert r.body_bytes == 500 * 37
+                assert r.rate() > 0.0
+                assert percentile(r.latencies, 500) <= percentile(r.latencies, 990)
+                let page = bench_page(Paint {}, r)
+                assert page.contains("p50") && page.contains("p99")
+                true
+            } catch { NetError { .. } => false }
+            assert ok
+        }?
+    }
+}
+
+test "bench: statuses are tallied, and connections can be fresh each time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_demo() { port =>
+            let ok = try {
+                let r = bench(Req { url: "http://localhost:$port/status/500" }, BenchOptions { requests: 20, concurrency: 2, keep_alive: false })?
+                assert r.statuses == [StatusCount { status: 500, count: 20 }]
+                assert r.failed() == 0
+                assert r.connections == 20
+                true
+            } catch { NetError { .. } => false }
+            assert ok
+        }?
+    }
+}
+
+/// Runs `body` with the port of a UI server for `config`.
+@inline
+priv fn with_ui(move config: UiConfig, body: u16 -> ()) needs { std.tasks.Tasks, std.sys.Host } fails { std.sys.IoError, http.WorkerLimitExceeded } {
+    let pool = http.WorkerPool.new(http.WorkerConfig { workers: 2 })?
+    defer pool.release()
+    let listener = http.listen(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    provide { StopFlagMem, UiWorker(move config), http.SseHub.None } {
+        scope {
+            let workers = fork { pool.run() }
+            let serving = fork {
+                provide { http.WorkerLane.FromPool(pool), UiRoutes, StopTicker, http.PipeLane.None } {
+                    http.serve_exchange_on(listener, http.ServeOptions { tick_ms: .Some(5), drain_ms: 200, config: ui_limits() }) ?? ()
+                }
+            }
+            body(port)
+            StopFlag.stop()
+            std.tasks.Task.join_ok(move serving)
+            pool.close()
+            std.tasks.Task.join_ok(move workers)
+        }
+    }
+}
+
+priv fn ask(port: u16, path: str, body: str) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let method = if body.is_empty() { "GET" } else { "POST" }
+    fetch(Req { method, url: "http://localhost:$port$path", headers: [Header { name: "X-Bloodreq", value: "1" }], body: body.clone() }, SendOptions {})
+}
+
+test "ui: serves the page and refuses foreign callers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_ui(UiConfig { dir: "examples" }) { port =>
+            let at = "http://localhost:$port"
+            assert fetch(Req { url: "$at/" }, SendOptions {}) == "200 $PAGE"
+            assert fetch(Req { url: "$at/api/state" }, SendOptions {}).starts_with("403 ")
+            assert fetch(Req { url: "$at/", headers: [Header { name: "Host", value: "evil.example" }] }, SendOptions {}).starts_with("403 ")
+            assert ask(port, "/api/state", "").contains("api.http")
+            assert ask(port, "/api/send", "junk").starts_with("400 ")
+        }?
+    }
+}
+
+test "ui: sends through the proxy, chains responses and keeps history on disk" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "state/history.json")
+        let api_error = ""
+        with_demo() { api =>
+            try {
+                with_ui(UiConfig { dir: "examples", history_path: path.clone() }) { port =>
+                    let vars = "\"vars\":[{\"name\":\"host\",\"value\":\"http://localhost:$api\"}]"
+                    let login = ask(port, "/api/send", "{\"req\":{\"id\":\"login\",\"method\":\"POST\",\"url\":\"{{host}}/login\",\"body\":\"{\\\"user\\\":\\\"ada\\\",\\\"password\\\":\\\"engine\\\"}\",\"captures\":[{\"name\":\"token\",\"value\":\"json.token\"}]},$vars}")
+                    assert login.starts_with("200 ")
+                    assert login.contains("\"captured\":[{\"name\":\"token\",\"value\":\"demo-token-42\"}]")
+                    let me = ask(port, "/api/send", "{\"req\":{\"url\":\"{{host}}/me\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer {{login.response.body.$$.token}}\"}]},$vars}")
+                    assert me.contains("\"status\":200")
+                    let curl = ask(port, "/api/curl", "{\"req\":{\"url\":\"{{host}}/me\"},$vars}")
+                    assert curl.contains("curl http://localhost:$api/me")
+                    let down = ask(port, "/api/send", "{\"req\":{\"url\":\"http://localhost:1/\"}}")
+                    assert down.contains("connection refused")
+                    assert ask(port, "/api/state", "").contains("{{host}}/login")
+                }?
+            } catch {
+                std.sys.IoError { .. } => api_error = "io"
+                http.WorkerLimitExceeded { .. } => api_error = "threads"
+            }
+        }?
+        assert api_error == ""
+        // A second server starts with what the first one stored, without variable values.
+        let kept = std.sys.Fs.read_text(path)?
+        assert kept.contains("{{host}}/login")
+        assert !kept.contains("demo-token-42")
+        with_ui(UiConfig { dir: "examples", history_path: path.clone() }) { port =>
+            assert ask(port, "/api/state", "").contains("{{host}}/login")
+            assert ask(port, "/api/history/clear", "{}").starts_with("204")
+            assert !ask(port, "/api/state", "").contains("{{host}}/login\",\"headers\":[],\"body\":\"{\\\"user")
+        }?
+        assert std.sys.Fs.read_text(path)? == "[]"
+    }
+}
+
+test "ui: the embedded page is web/index.html (if not, run tools/embed-page.sh)" {
+    provide { std.sys.Host } { assert std.sys.Fs.read_text("web/index.html")? == PAGE }
+}
+
+test "load: missing and broken files say what is wrong" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let bad = std.path.join(dir.path(), "bad.http")
+        std.sys.Fs.write(bad, std.bytes.of_str("GET http://x/\n# @assert what\n"))?
+        for path in ["/no/such/file.http", bad] {
+            let detail = try {
+                let _ = load_collection(path)?
+                ""
+            } catch { LoadError { detail } => detail }
+            assert detail.contains(".http")
+        }
+    }
+}

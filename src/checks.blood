@@ -1,0 +1,226 @@
+/// Assertions: reading a value out of a response (`json.user.id`) and comparing it.
+namespace bloodreq
+
+@derive(Eq, Show, std.Json)
+pub struct CheckResult {
+    pub text: str
+    pub ok: bool
+    /// What the response held instead, for a failed check.
+    pub got: str = ""
+}
+
+priv fn is_op(op: str) -> bool {
+    match op {
+        "==" | "!=" | "<=" | ">=" | "<" | ">" | "contains" | "exists" | "missing" => true
+        _ => false
+    }
+}
+
+pub fn Check.text(c: Check) -> str {
+    if c.expected.is_empty() && (c.op == "exists" || c.op == "missing") { "${c.subject} ${c.op}" } else { "${c.subject} ${c.op} ${c.expected}" }
+}
+
+/// Reads `status == 200`, `json.items[0].id exists` or `header.Content-Type contains json`.
+pub fn parse_check(line: str) -> Option<Check> {
+    let text = line.trim().clone()
+    // The subject ends at the first space outside `["..."]`.
+    let end: u64 = 0
+    let quoted = false
+    while end < text.len() {
+        let b = text.byte(end)
+        if b == '"' { quoted = !quoted }
+        if b == ' ' && !quoted { break }
+        end += 1
+    }
+    if end >= text.len() { return .None }
+    let subject = text[0..end].clone()
+    if !known_subject(subject) { return .None }
+    let rest = text[end..].trim().clone()
+    let op_end = rest.find(" ") ?? rest.len()
+    let op = rest[0..op_end].clone()
+    if op == "===" { op = "==" }
+    if op == "!==" { op = "!=" }
+    if op == "equals" { op = "==" }
+    if op == "includes" { op = "contains" }
+    if !is_op(op) { return .None }
+    let expected = rest[op_end..].trim().clone()
+    let unary = op == "exists" || op == "missing"
+    if expected.is_empty() != unary { return .None }
+    .Some(Check { subject, op, expected })
+}
+
+pub fn known_subject(s: str) -> bool {
+    s == "status" || s == "time" || s == "size" || s == "body" || s == "json" || s == "$$" || s.starts_with("json.") || s.starts_with("json[") || s.starts_with("$$.") || s.starts_with("$$[") || (s.starts_with("header.") && s.len() > 7)
+}
+
+/// One step of a JSON path: a member name, or a position.
+@derive(Eq, Show)
+pub enum Step { Key(str), Index(u64) }
+
+/// Splits `a.b[0]["odd key"]` into steps, or answers `.None` when it isn't a path.
+pub fn parse_path(path: str) -> Option<Vec<Step>> {
+    let steps: Vec<Step> = []
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == '.' { i += 1; continue }
+        if b == '[' {
+            let close = path.find_from("]", i) ?? return .None
+            let inner = path[i + 1..close].trim().clone()
+            if inner.len() >= 2 && (inner.starts_with("\"") || inner.starts_with("'")) {
+                steps.push(.Key(inner[1..inner.len() - 1].clone()))
+            } else {
+                let n = std.num.parse_u64(inner) ?? return .None
+                steps.push(.Index(n))
+            }
+            i = close + 1
+            continue
+        }
+        let end = i
+        while end < path.len() && path.byte(end) != '.' && path.byte(end) != '[' { end += 1 }
+        let word = path[i..end].clone()
+        // A leading `$` is the document itself.
+        if word != "$$" || !steps.is_empty() { steps.push(.Key(word)) }
+        i = end
+    }
+    .Some(steps)
+}
+
+/// The value at `path`, or `.None` when any step is missing. `length` counts an array's items or
+/// a string's bytes, unless an object has a member by that name.
+pub fn json_at(doc: std.json.Value, path: str) -> Option<std.json.Value> {
+    let .Some(steps) = parse_path(path) else { return .None }
+    let cur = doc.clone()
+    for step in steps {
+        let next: Option<std.json.Value> = match step {
+            .Index(n) => (try cur.at(n)).ok()
+            .Key(k) => {
+                if cur.is_object() {
+                    (try cur.get(k)).ok()
+                } else if k == "length" && cur.is_array() {
+                    .Some(std.json.Value.from_u64(cur.len()))
+                } else if k == "length" && cur.as_str() is .Some(s) {
+                    .Some(std.json.Value.from_u64(s.len()))
+                } else {
+                    // `items.0.id` is how some clients write `items[0].id`.
+                    match (try std.num.parse_u64(k)).ok() {
+                        .Some(n) => (try cur.at(n)).ok()
+                        .None => .None
+                    }
+                }
+            }
+        }
+        let .Some(found) = next else { return .None }
+        cur = found
+    }
+    .Some(cur)
+}
+
+priv fn json_path_of(subject: str) -> str {
+    if subject.starts_with("json") { subject[4..].clone() } else { subject[1..].clone() }
+}
+
+/// The JSON value a subject names. Text subjects come back as strings and `status`, `time` (ms)
+/// and `size` (bytes) as numbers.
+priv fn subject_value(subject: str, saved: Saved) -> Option<std.json.Value> {
+    if subject == "status" { return .Some(std.json.Value.from_u64(saved.status.to_u64())) }
+    if subject == "time" { return .Some(std.json.Value.from_u64(saved.total_ns / 1_000_000)) }
+    if subject == "size" { return .Some(std.json.Value.from_u64(saved.body.len())) }
+    if subject == "body" { return .Some(.Str(saved.body.clone())) }
+    if subject.starts_with("header.") {
+        let value = header_get(saved.headers, subject[7..]) ?? return .None
+        return .Some(.Str(value))
+    }
+    let doc = (try std.json.Value.parse(saved.body)).ok() ?? return .None
+    json_at(doc, json_path_of(subject))
+}
+
+/// A subject as text: a string without its quotes, anything else as JSON.
+pub fn read_subject(subject: str, saved: Saved) -> Option<str> {
+    let value = subject_value(subject, saved) ?? return .None
+    .Some(show_value(value))
+}
+
+priv fn show_value(v: std.json.Value) -> str {
+    match v {
+        .Str(value) => value.clone()
+        _ => v.encode()
+    }
+}
+
+/// Equality that ignores member order and how a number is spelled (`1` and `1.0`).
+pub fn json_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    if a == b { return true }
+    if a.is_number() && b.is_number() {
+        // Integers compare exactly: two large ids can round to the same f64.
+        if a.as_i64() is .Some(x) { if b.as_i64() is .Some(y) { return x == y } }
+        return a.as_f64() == b.as_f64()
+    }
+    if a.is_array() && b.is_array() {
+        if a.len() != b.len() { return false }
+        for i in 0..a.len() {
+            let .Some(x) = a.at_view(i) else { return false }
+            let .Some(y) = b.at_view(i) else { return false }
+            if !json_equal(x, y) { return false }
+        }
+        return true
+    }
+    if a is .Object { keys, values } {
+        if !b.is_object() || a.len() != b.len() { return false }
+        for i in 0..keys.len() {
+            let .Some(y) = b.get_view(keys[i]) else { return false }
+            if !json_equal(values[i], y) { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn clip(s: str) -> str {
+    let one = s.replace("\n", " ")
+    if one.len() <= 80 { return one }
+    "${one[0..one.floor_char_boundary(77)]}..."
+}
+
+/// Runs one check. A subject that isn't in the response fails every operator except `missing`.
+pub fn run_check(check: Check, saved: Saved) -> CheckResult {
+    let text = check.text()
+    let actual = subject_value(check.subject, saved)
+    if check.op == "exists" { return CheckResult { text, ok: actual.is_some(), got: if actual.is_some() { "" } else { "nothing there" } } }
+    let .Some(value) = actual else {
+        return CheckResult { text, ok: check.op == "missing", got: if check.op == "missing" { "" } else { "nothing there" } }
+    }
+    if check.op == "missing" { return CheckResult { text, ok: false, got: clip(show_value(value)) } }
+    // An expected value that isn't JSON is a bare word: `json.name == Ada`.
+    let want = (try std.json.Value.parse(check.expected)).ok() ?? std.json.Value.Str(check.expected.clone())
+    let ok = match check.op {
+        "==" => json_equal(value, want) || (value.is_str() && !want.is_str() && show_value(value) == check.expected)
+        "!=" => !json_equal(value, want)
+        "contains" => contains_value(value, want)
+        op => compare(value, want, op)
+    }
+    CheckResult { text, ok, got: if ok { "" } else { clip(show_value(value)) } }
+}
+
+priv fn contains_value(value: std.json.Value, want: std.json.Value) -> bool {
+    if value.is_array() {
+        for i in 0..value.len() {
+            if value.at_view(i) is .Some(item) { if json_equal(item, want) { return true } }
+        }
+        return false
+    }
+    show_value(value).contains(show_value(want))
+}
+
+priv fn compare(value: std.json.Value, want: std.json.Value, op: str) -> bool {
+    // A header is text even when it holds a number, so numbers in strings count.
+    let a = std.num.parse_f64(show_value(value)) ?? return false
+    let b = std.num.parse_f64(show_value(want)) ?? return false
+    match op {
+        "<" => a < b
+        "<=" => a <= b
+        ">" => a > b
+        ">=" => a >= b
+        _ => false
+    }
+}

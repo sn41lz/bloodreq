@@ -1,0 +1,409 @@
+/// The HTTP/1.1 transport behind the CLI, the runner, the load tester and the UI proxy. It keeps
+/// its own clock readings per phase and leaves the connection open so `bench` can reuse it.
+/// Sockets, TLS 1.3 and chunked decoding come from Blood's `http` package.
+namespace bloodreq
+
+/// Why a request got no response. `kind` is one word a script can match on.
+@derive(Eq, Show)
+pub struct NetError {
+    pub kind: str
+    pub detail: str
+}
+
+pub const MAX_BODY_BYTES: u64 = 67_108_864
+priv const MAX_HEAD_BYTES: u64 = 262_144
+priv const MAX_REDIRECTS: u64 = 10
+priv const READ_CHUNK: u64 = 65_536
+
+/// A URL that has been resolved, ready to dial any number of times.
+pub struct Target {
+    pub url: http.Url
+    pub addrs: Vec<std.sys.SocketAddr>
+    pub dns_ns: u64
+}
+
+/// The head of a response whose body went into the caller's buffer.
+pub struct Head {
+    pub status: u16
+    pub minor: u8
+    pub headers: Vec<Header>
+    pub keep_alive: bool
+    pub ttfb_ns: u64
+}
+
+priv fn net_fail<T>(kind: str, detail: str) -> T fails { NetError } {
+    fail NetError { kind: kind.clone(), detail: detail.clone() }
+}
+
+/// Adds `http://` when the URL has no scheme, so `localhost:3000/x` and `:3000/x` work.
+pub fn normalize_url(raw: str) -> str {
+    let url = raw.trim().clone()
+    if url.starts_with(":") { return "http://localhost$url" }
+    if url.contains("://") { url } else { "http://$url" }
+}
+
+pub fn parse_target(raw: str) -> http.Url fails { NetError } {
+    let text = normalize_url(raw)
+    try { http.parse_url(text)? } catch {
+        http.BadUrl { .. } => net_fail("url", "can't parse `$text` as an http:// or https:// URL")?
+    }
+}
+
+/// Resolves the host. IPv4 addresses come first: a local server that listens on `127.0.0.1` only
+/// is far more common than one that listens on `::1` only.
+pub fn resolve(url: http.Url) -> Target needs { std.sys.Dns, std.sys.Clock } fails { NetError } {
+    let started = std.sys.Clock.now()
+    let bare = if url.host.starts_with("[") && url.host.ends_with("]") { url.host[1..url.host.len() - 1].clone() } else { url.host.clone() }
+    let port = if url.port == 0 { http.default_port(url.scheme) } else { url.port }
+    let found = try { std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(bare)?, port)? } catch {
+        std.Malformed { .. } => net_fail("dns", "the resolver returned a bad address for `$bare`")?
+        _ => net_fail("dns", "can't resolve host `$bare`")?
+    }
+    let addrs: Vec<std.sys.SocketAddr> = []
+    for a in found { if a.is_v4() { addrs.push(a) } }
+    for a in found { if !a.is_v4() { addrs.push(a) } }
+    if addrs.is_empty() { net_fail<()>("dns", "no address for `$bare`")? }
+    Target { url: url.clone(), addrs, dns_ns: std.sys.Clock.now() - started }
+}
+
+priv fn describe_io(err: std.sys.IoError) -> str {
+    match err.kind {
+        .TimedOut => "timed out"
+        .BrokenPipe => "the server closed the connection"
+        .Other { code } if code == std.os.ECONNREFUSED => "connection refused"
+        .Other { code } if code == std.os.ECONNRESET => "connection reset by the server"
+        .Other { code } if code == std.os.EHOSTUNREACH => "host unreachable"
+        .Other { code } if code == std.os.ENETUNREACH => "network unreachable"
+        _ => "$err"
+    }
+}
+
+priv fn io_error(err: std.sys.IoError, what: str) -> NetError {
+    let kind = if err.kind is .TimedOut { "timeout" } else { what.clone() }
+    NetError { kind, detail: describe_io(err) }
+}
+
+priv fn tls_error(err: tls.Error) -> NetError {
+    let detail = match err {
+        .Cert { fault, .. } => "the server's certificate was refused: $fault"
+        .Alert { code: 70, .. } => "the server doesn't support TLS 1.3, the only version bloodreq speaks"
+        .Alert { code, .. } => "the server ended the TLS handshake with alert $code (bloodreq speaks TLS 1.3 only)"
+        .Protocol { rule, .. } => "TLS protocol error: $rule (bloodreq speaks TLS 1.3 only)"
+        .Truncated { .. } => "the encrypted stream was cut off"
+        .Io { fault } => describe_io(fault)
+    }
+    NetError { kind: "tls", detail }
+}
+
+/// Loads the machine's trusted certificates, or nothing for a cleartext URL.
+pub fn load_roots(url: http.Url) -> Option<std.sync.Shared<tls.TrustStore>> needs { std.sys.TlsRoots } fails { NetError } {
+    if url.scheme is .Http { return .None }
+    let store = try { tls.TrustStore.system()? } catch {
+        err => net_fail("tls", "can't load the system's trusted certificates: $err")?
+    }
+    .Some(std.sync.Shared.new(move store))
+}
+
+pub fn release_roots(move roots: Option<std.sync.Shared<tls.TrustStore>>) {
+    if move roots is .Some(r) { std.sync.Shared.release(move r) }
+}
+
+pub fn share_roots(roots: Option<std.sync.Shared<tls.TrustStore>>) -> Option<std.sync.Shared<tls.TrustStore>> {
+    match roots {
+        .Some(r) => .Some(std.sync.Shared.share(r))
+        .None => .None
+    }
+}
+
+/// Opens a connection and, for `https`, completes the TLS handshake. Adds to `timing`.
+pub fn dial(target: Target, roots: Option<std.sync.Shared<tls.TrustStore>>, deadline: u64, mut timing: Timing) -> http.Socket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { NetError } {
+    let started = std.sys.Clock.now()
+    let fd = connect_any(target, deadline)?
+    timing.connect = std.sys.Clock.now() - started
+    if target.url.scheme is .Http {
+        return try { http.Socket.from_fd(move fd)? } catch { err => fail io_error(err, "connect") }
+    }
+    let host = target.url.host
+    let ready = try { tls_ready(host)? } catch {
+        err => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        }
+    }
+    let (name, seed) = ready
+    let .Some(shared) = share_roots(roots) else {
+        std.sys.Net.close_quiet(move fd)
+        fail NetError { kind: "tls", detail: "no trusted certificates loaded" }
+    }
+    let client = tls.Client.from_shared(move name, move shared, ["http/1.1"], [])
+    let hs = tls.io.Handshake.from_client_manual(client, move fd, seed, std.sys.Clock.wall())
+    tls.Client.close(move client)
+    let tls_started = std.sys.Clock.now()
+    let sock = try { http.Socket.handshake(move hs, deadline)? } catch {
+        std.sys.IoError { path, kind } => fail io_error(std.sys.IoError { path, kind }, "tls")
+        err => fail tls_error(err)
+    }
+    timing.tls = std.sys.Clock.now() - tls_started
+    sock
+}
+
+priv fn tls_ready(host: str) -> (tls.ServerName, [u8; 32]) needs { std.sys.Random } fails { NetError } {
+    let name = try { tls.ServerName.parse(host)? } catch {
+        tls.BadServerName => net_fail("tls", "`$host` isn't a valid TLS server name")?
+    }
+    let bytes = try { std.sys.Random.bytes(32)? } catch {
+        std.os.Errno => net_fail("tls", "the system has no random bytes")?
+    }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = bytes[i] }
+    (name, seed)
+}
+
+priv fn connect_any(target: Target, deadline: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { NetError } {
+    let last = NetError { kind: "connect", detail: "no address to dial" }
+    let count = target.addrs.len()
+    for i in 0..count {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail NetError { kind: "timeout", detail: "timed out while connecting" } }
+        // An address that never answers may use only its share of the time that's left.
+        let left = (deadline - now) / (count - i)
+        let wait = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
+        match move (try std.sys.Net.connect(target.addrs[i], .Some(wait))) {
+            .Ok(fd) => return fd
+            .Err(err) => {
+                let kind = if err.kind is .TimedOut { "timeout" } else { "connect" }
+                last = NetError { kind, detail: "can't connect to ${target.url.host}:${target.addrs[i].port()}: ${describe_io(err)}" }
+            }
+        }
+    }
+    fail last
+}
+
+priv fn is_token_byte(b: u8) -> bool {
+    if b >= 'a' && b <= 'z' { return true }
+    if b >= 'A' && b <= 'Z' { return true }
+    if b >= '0' && b <= '9' { return true }
+    b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' || b == '*' || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+}
+
+pub fn is_token(s: str) -> bool {
+    for i in 0..s.len() { if !is_token_byte(s.byte(i)) { return false } }
+    !s.is_empty()
+}
+
+priv fn has_control(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b < 32 && b != '\t') || b == 127 { return true }
+    }
+    false
+}
+
+/// The bytes that go on the wire. Header names and values are checked first, so a variable
+/// holding a line break can't add a header of its own.
+pub fn request_bytes(method: str, url: http.Url, headers: Vec<Header>, body: [u8], keep_alive: bool) -> std.bytes.Bytes fails { NetError } {
+    if !is_token(method) { net_fail<()>("request", "`$method` isn't an HTTP method")? }
+    if has_control(url.target) || url.target.contains(" ") { net_fail<()>("url", "the URL holds a space or control character: encode it as %20")? }
+    let out = std.bytes.Bytes.with_capacity(256 + body.len())
+    out.push_str(method)
+    out.push_str(" ")
+    out.push_str(if url.target.is_empty() { "/" } else { url.target })
+    out.push_str(" HTTP/1.1\r\n")
+    if header_get(headers, "Host") is .None {
+        out.push_str("Host: ")
+        out.push_str(url.host)
+        if url.port != 0 && url.port != http.default_port(url.scheme) {
+            out.push_str(":")
+            out.push_u64(url.port.to_u64())
+        }
+        out.push_str("\r\n")
+    }
+    if header_get(headers, "User-Agent") is .None { out.push_str("User-Agent: bloodreq/$VERSION\r\n") }
+    if header_get(headers, "Accept") is .None { out.push_str("Accept: */*\r\n") }
+    if header_get(headers, "Connection") is .None { out.push_str(if keep_alive { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" }) }
+    for h in headers {
+        let name: str = h.name
+        // bloodreq always sends the whole body, so it alone states the framing.
+        if name.eq_ignore_ascii_case("Content-Length") || name.eq_ignore_ascii_case("Transfer-Encoding") { continue }
+        if !is_token(name) { net_fail<()>("request", "`$name` isn't a valid header name")? }
+        if has_control(h.value) { net_fail<()>("request", "header `$name` holds a line break or control character")? }
+        out.push_str(name)
+        out.push_str(": ")
+        out.push_str(h.value)
+        out.push_str("\r\n")
+    }
+    if body.len() > 0 || method == "POST" || method == "PUT" || method == "PATCH" {
+        out.push_str("Content-Length: ")
+        out.push_u64(body.len())
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out.push_bytes(body)
+    out
+}
+
+/// Where the blank line that ends the head stops, looking from `from`.
+priv fn head_end(rx: [u8], from: u64) -> Option<u64> {
+    let i = if from > 3 { from - 3 } else { 0 }
+    while i + 4 <= rx.len() {
+        if rx[i + 3] == '\n' && rx[i] == '\r' && rx[i + 1] == '\n' && rx[i + 2] == '\r' { return .Some(i + 4) }
+        i += 1
+    }
+    .None
+}
+
+pub fn parse_header_lines(lines: str) -> Vec<Header> {
+    let out: Vec<Header> = []
+    for line in lines.split("\r\n") {
+        let colon = line.find(":") ?? continue
+        out.push(Header { name: line[0..colon].trim().clone(), value: line[colon + 1..].trim().clone() })
+    }
+    out
+}
+
+priv fn read_more(mut sock: http.Socket, mut rx: std.bytes.Bytes, deadline: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    try { sock.read(mut rx, READ_CHUNK, deadline)? } catch {
+        std.sys.IoError { path, kind } => fail io_error(std.sys.IoError { path, kind }, "read")
+        err => fail tls_error(err)
+    }
+}
+
+/// Sends one request and reads one whole response. `rx` is scratch space and `body` receives the
+/// decoded body; both are cleared first so callers can reuse them.
+pub fn exchange(mut sock: http.Socket, request: std.bytes.Bytes, head_only: bool, deadline: u64, mut rx: std.bytes.Bytes, mut body: std.bytes.Bytes) -> Head
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    rx.clear()
+    body.clear()
+    try { sock.write_all(request, deadline)? } catch {
+        std.sys.IoError { path, kind } => fail io_error(std.sys.IoError { path, kind }, "write")
+        err => fail tls_error(err)
+    }
+    let sent = std.sys.Clock.now()
+    let scanned: u64 = 0
+    let head: http.ReplyHead = loop {
+        if head_end(rx, scanned) is .Some(end) {
+            let parsed = try { http.parse_reply_head(rx.view_of()[0..end], head_only)? } catch {
+                http.BadReply { .. } => net_fail("response", "the server's reply isn't valid HTTP/1.x")?
+            }
+            if parsed.status >= 200 || parsed.status == 101 { break parsed }
+            // A 1xx is only a progress note: drop it and read on.
+            rx.consume(end)
+            scanned = 0
+            continue
+        }
+        scanned = rx.len()
+        if scanned > MAX_HEAD_BYTES { net_fail<()>("response", "the response headers are over 256 KiB")? }
+        if read_more(mut sock, mut rx, deadline)? == 0 {
+            net_fail<()>("read", if scanned == 0 { "the server closed the connection without replying" } else { "the connection closed inside the response headers" })?
+        }
+    }
+    let ttfb_ns = std.sys.Clock.now() - sent
+    let headers = parse_header_lines(head.headers)
+    let framed = true
+    match head.framing {
+        .Empty => ()
+        .Sized { len } => {
+            if len > MAX_BODY_BYTES { net_fail<()>("response", "the body is over 64 MiB")? }
+            while rx.len() - head.body_start < len {
+                if read_more(mut sock, mut rx, deadline)? == 0 {
+                    net_fail<()>("read", "the connection closed after ${rx.len() - head.body_start} of $len body bytes")?
+                }
+            }
+            body.push_bytes(rx.view_of()[head.body_start..head.body_start + len])
+        }
+        .Chunked => {
+            let decoder = http.ChunkedDecoder.new()
+            rx.consume(head.body_start)
+            loop {
+                let used = try { decoder.feed_bounded(rx, mut body, MAX_BODY_BYTES)? } catch {
+                    http.BadReply { .. } => net_fail("response", "the chunked body is malformed")?
+                    http.BodyTooLarge { .. } => net_fail("response", "the body is over 64 MiB")?
+                }
+                rx.consume(used)
+                if decoder.is_done() { break }
+                if read_more(mut sock, mut rx, deadline)? == 0 { net_fail<()>("read", "the connection closed inside a chunked body")? }
+            }
+        }
+        .UntilClose => {
+            framed = false
+            while read_more(mut sock, mut rx, deadline)? > 0 {
+                if rx.len() - head.body_start > MAX_BODY_BYTES { net_fail<()>("response", "the body is over 64 MiB")? }
+            }
+            body.push_bytes(rx.view_of()[head.body_start..])
+        }
+    }
+    let conn = std.text.ascii_lower_str(header_get(headers, "Connection") ?? "")
+    let keep_alive = framed && !conn.contains("close") && (head.minor == 1 || conn.contains("keep-alive"))
+    Head { status: head.status, minor: head.minor, headers, keep_alive, ttfb_ns }
+}
+
+@derive(Copy)
+pub struct SendOptions {
+    pub timeout_ms: u64 = 30_000
+    pub follow: bool = false
+}
+
+/// Sends `req` on a fresh connection and returns the response, following redirects when asked.
+/// The variables in `req` must already be filled in.
+pub fn send(req: Req, options: SendOptions) -> Resp
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { NetError } {
+    let started = std.sys.Clock.now()
+    let deadline = started + options.timeout_ms * 1_000_000
+    let url = parse_target(req.url)?
+    let method = req.method.clone()
+    let headers = req.headers.clone()
+    let body = std.bytes.of_str(req.body)
+    let timing = Timing {}
+    for _ in 0..=MAX_REDIRECTS {
+        let target = resolve(url)?
+        timing.dns += target.dns_ns
+        let rx = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        let head = send_once(target, method, headers, body, deadline, mut timing, mut rx, mut out)?
+        timing.ttfb = head.ttfb_ns
+        let location = header_get(head.headers, "Location")
+        if !options.follow || !http.is_redirect(head.status) || location is .None {
+            timing.total = std.sys.Clock.now() - started
+            let wire_bytes = out.len()
+            return Resp {
+                status: head.status, minor: head.minor, body: decode_body(head.headers, move out)
+                headers: head.headers, wire_bytes, timing, url: http.url_text(url)
+            }
+        }
+        let next = try { http.resolve_location(url, location ?? "")? } catch {
+            _ => net_fail("redirect", "the server sent a Location that isn't a usable URL")?
+        }
+        if !http.same_origin(url, next) {
+            headers.retain { h => !h.name.eq_ignore_ascii_case("Authorization") && !h.name.eq_ignore_ascii_case("Cookie") && !h.name.eq_ignore_ascii_case("Host") }
+        }
+        if (head.status == 303 && method != "HEAD") || ((head.status == 301 || head.status == 302) && method == "POST") {
+            method = "GET"
+            body = []
+            headers.retain { h => !h.name.eq_ignore_ascii_case("Content-Type") }
+        }
+        url = next
+    }
+    net_fail("redirect", "gave up after $MAX_REDIRECTS redirects")?
+}
+
+priv fn send_once(target: Target, method: str, headers: Vec<Header>, body: [u8], deadline: u64, mut timing: Timing, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes) -> Head
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { NetError } {
+    let request = request_bytes(method, target.url, headers, body, false)?
+    let roots = load_roots(target.url)?
+    defer release_roots(move roots)
+    let sock = dial(target, roots, deadline, mut timing)?
+    defer sock.close()
+    exchange(mut sock, request, method == "HEAD", deadline, mut rx, mut out)?
+}
+
+/// Undoes `Content-Encoding`. A body that won't decode is returned as it came.
+priv fn decode_body(headers: Vec<Header>, move raw: std.bytes.Bytes) -> Vec<u8> {
+    let encoding = header_get(headers, "Content-Encoding") ?? ""
+    if encoding.is_empty() || encoding.eq_ignore_ascii_case("identity") || raw.is_empty() { return std.bytes.Bytes.into_vec(move raw) }
+    match move (try http.decode_content(encoding, raw, MAX_BODY_BYTES)) {
+        .Ok(plain) => plain
+        .Err(_) => std.bytes.Bytes.into_vec(move raw)
+    }
+}

@@ -1,0 +1,239 @@
+/// `.http` / `.rest` files: the format the VS Code REST Client and JetBrains HTTP Client share.
+namespace bloodreq
+
+@derive(Eq, Show)
+pub struct ParseError {
+    pub line: u64
+    pub detail: str
+}
+
+priv fn is_comment(line: str) -> bool { line.starts_with("#") || line.starts_with("//") }
+
+/// The text of a comment line without its marker.
+priv fn comment_text(line: str) -> str {
+    if line.starts_with("//") { line[2..].trim().clone() } else { line[1..].trim().clone() }
+}
+
+/// `@name = value`, a variable for the whole file.
+priv fn file_var(line: str) -> Option<Var> {
+    if !line.starts_with("@") { return .None }
+    let eq = line.find("=") ?? return .None
+    let name = line[1..eq].trim().clone()
+    if name.is_empty() || name.contains(" ") { return .None }
+    .Some(Var { name, value: line[eq + 1..].trim().clone() })
+}
+
+priv fn is_method(word: str) -> bool {
+    if word.is_empty() || word.len() > 20 { return false }
+    for i in 0..word.len() {
+        let b = word.byte(i)
+        if (b < 'A' || b > 'Z') && b != '-' { return false }
+    }
+    true
+}
+
+/// Reads `METHOD URL HTTP/1.1`, where only the URL is required.
+priv fn request_line(line: str, mut req: Req) {
+    let text = line.trim().clone()
+    let space = text.find(" ") ?? text.len()
+    if space < text.len() && is_method(text[0..space]) {
+        req.method = text[0..space].clone()
+        text = text[space..].trim().clone()
+    }
+    let tail = text.rfind(" HTTP/") ?? text.len()
+    text = text[0..tail].trim().clone()
+    if req.method == "GRAPHQL" {
+        req.method = "POST"
+        req.graphql = true
+    }
+    req.url = text
+}
+
+/// `# @name x`, `# @assert ...`, `# @capture x = json.y`: directives other clients read as comments.
+priv fn directive(text: str, line: u64, mut req: Req) fails { ParseError } {
+    if !text.starts_with("@") { return }
+    let space = text.find(" ") ?? text.len()
+    let word = text[0..space].clone()
+    let rest = text[space..].trim().clone()
+    match word {
+        "@name" => {
+            req.id = rest
+            // Multipart boundaries are only recognized after CRLF line breaks.
+    if std.text.ascii_lower_str(header_get(req.headers, "Content-Type") ?? "").starts_with("multipart/") {
+        req.body = "${req.body.replace("\n", "\r\n")}\r\n"
+    }
+    if req.name.is_empty() { req.name = req.id.clone() }
+        }
+        "@assert" => match parse_check(rest) {
+            .Some(c) => req.checks.push(c)
+            .None => fail ParseError { line, detail: "can't read `@assert $rest`: write `subject op value`, such as `status == 200` or `json.id exists`" }
+        }
+        "@capture" => {
+            let v = parse_var(rest) ?? fail ParseError { line, detail: "can't read `@capture $rest`: write `name = json.path`" }
+            let subject = v.value.trim().clone()
+            if !known_subject(subject) { fail ParseError { line, detail: "`@capture`: `$subject` isn't something a response has" } }
+            req.captures.push(Var { name: v.name.clone(), value: subject })
+        }
+        // Settings for other clients, such as `# @no-redirect` or `# @prompt`.
+        _ => ()
+    }
+}
+
+@derive(Copy)
+priv enum Stage { Before, Headers, Body }
+
+priv fn finish(mut out: Collection, move req: Req, move body: Vec<str>, started: bool) {
+    if !started { return }
+    while body.len() > 0 && body[body.len() - 1].trim().is_empty() { body.truncate(body.len() - 1) }
+    if body.len() == 1 && body[0].starts_with("< ") {
+        req.body_file = body[0][2..].trim().clone()
+    } else {
+        req.body = std.text.join(body, "\n")
+    }
+    // The VS Code client marks GraphQL with a header it never sends.
+    if header_get(req.headers, "X-REQUEST-TYPE") is .Some(kind) {
+        if kind.eq_ignore_ascii_case("graphql") { req.graphql = true }
+        req.headers.retain { h => !h.name.eq_ignore_ascii_case("X-REQUEST-TYPE") }
+    }
+    // Multipart boundaries are only recognized after CRLF line breaks.
+    if std.text.ascii_lower_str(header_get(req.headers, "Content-Type") ?? "").starts_with("multipart/") {
+        req.body = "${req.body.replace("\n", "\r\n")}\r\n"
+    }
+    if req.name.is_empty() { req.name = "${req.method} ${req.url}" }
+    out.requests.push(move req)
+}
+
+pub fn parse_http(source: str) -> Collection fails { ParseError } {
+    let out = Collection {}
+    let req = Req {}
+    let body: Vec<str> = []
+    let stage = Stage.Before
+    let started = false
+    let script = ""
+    let script_line: u64 = 0
+    let in_script = false
+    let pre_script = false
+    let lines = source.replace("\r\n", "\n").split("\n")
+    for i in 0..lines.len() {
+        let raw = lines[i].clone()
+        let line = raw.trim().clone()
+        let n = i + 1
+        if in_script {
+            let end = raw.find("%}") ?? raw.len()
+            script.push(raw[0..end])
+            script.push("\n")
+            if end < raw.len() {
+                in_script = false
+                apply_script(script, pre_script, mut req)
+            }
+            continue
+        }
+        if line.starts_with("###") {
+            finish(mut out, std.mem.replace(mut req, Req {}), std.mem.replace(mut body, []), started)
+            started = false
+            stage = .Before
+            let hash: u64 = 3
+            while hash < line.len() && line.byte(hash) == '#' { hash += 1 }
+            req.name = line[hash..].trim().clone()
+            continue
+        }
+        // `> {% ... %}` checks the response; `< {% ... %}` would run before the request.
+        if line.starts_with("> {%") || line.starts_with("< {%") {
+            pre_script = line.starts_with("<")
+            script = ""
+            script_line = n
+            let after = line[4..].clone()
+            let end = after.find("%}") ?? after.len()
+            script.push(after[0..end])
+            script.push("\n")
+            in_script = end == after.len()
+            if !in_script { apply_script(script, pre_script, mut req) }
+            continue
+        }
+        if stage is .Before {
+            if line.is_empty() { continue }
+            if is_comment(line) {
+                directive(comment_text(line), n, mut req)?
+                continue
+            }
+            if file_var(line) is .Some(v) {
+                out.vars.push(v)
+                continue
+            }
+            request_line(line, mut req)
+            req.line = n
+            started = true
+            stage = .Headers
+            continue
+        }
+        if stage is .Headers {
+            if line.is_empty() {
+                stage = .Body
+                continue
+            }
+            if is_comment(line) {
+                directive(comment_text(line), n, mut req)?
+                continue
+            }
+            // A long URL may go on over indented lines.
+            let indented = raw.starts_with(" ") || raw.starts_with("\t")
+            if indented && req.headers.is_empty() {
+                req.url.push(line)
+                continue
+            }
+            let colon = line.find(":") ?? fail ParseError { line: n, detail: "expected `Header: value`, or a blank line before the body, but found `$line`" }
+            let name = line[0..colon].trim().clone()
+            if !is_token(name) && !name.contains("{{") { fail ParseError { line: n, detail: "`$name` isn't a valid header name" } }
+            req.headers.push(Header { name, value: line[colon + 1..].trim().clone() })
+            continue
+        }
+        // `> script.js` and `<> saved.json` lines after the body belong to JetBrains.
+        if line.starts_with("<> ") { continue }
+        if line.starts_with("> ") && line.ends_with(".js") {
+            req.skipped.push("external script `${line[2..]}`")
+            continue
+        }
+        if (line.starts_with("# @") || line.starts_with("// @")) {
+            directive(comment_text(line), n, mut req)?
+            continue
+        }
+        body.push(raw)
+    }
+    if in_script { fail ParseError { line: script_line, detail: "this `{%` script never ends with `%}`" } }
+    finish(mut out, move req, move body, started)
+    out
+}
+
+priv fn apply_script(source: str, pre: bool, mut req: Req) {
+    if pre {
+        req.skipped.push("pre-request script")
+        return
+    }
+    let found = read_script(source)
+    for c in found.checks { req.checks.push(c.clone()) }
+    for v in found.captures { req.captures.push(v.clone()) }
+    for s in found.skipped { req.skipped.push(s.clone()) }
+}
+
+/// Writes a collection as a `.http` file that [[parse_http]] reads back.
+pub fn to_http(c: Collection) -> str {
+    let out = ""
+    for v in c.vars { out.push("@${v.name} = ${v.value.replace("\n", " ")}\n") }
+    if c.vars.len() > 0 { out.push("\n") }
+    for r in c.requests {
+        out.push("### ${r.name.replace("\n", " ")}\n")
+        if !r.id.is_empty() { out.push("# @name ${r.id}\n") }
+        for k in r.checks { out.push("# @assert ${k.text()}\n") }
+        for v in r.captures { out.push("# @capture ${v.name} = ${v.value}\n") }
+        for s in r.skipped { out.push("# not imported: $s\n") }
+        out.push("${if r.graphql { "GRAPHQL" } else { r.method }} ${r.url}\n")
+        for h in r.headers { out.push("${h.name}: ${h.value}\n") }
+        if !r.body_file.is_empty() {
+            out.push("\n< ${r.body_file}\n")
+        } else if !r.body.is_empty() {
+            out.push("\n${r.body}\n")
+        }
+        out.push("\n")
+    }
+    out
+}

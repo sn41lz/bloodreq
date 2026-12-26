@@ -1,0 +1,242 @@
+/// Postman Collection v2.0/v2.1 JSON and Postman environment exports.
+namespace bloodreq
+
+priv fn text_at(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(found) => match found.as_str() {
+            .Some(s) => s
+            .None => if found.is_null() { "" } else { found.encode() }
+        }
+        .None => ""
+    }
+}
+
+priv fn is_off(v: std.json.Value, key: str, when: bool) -> bool {
+    match v.get_view(key) {
+        .Some(flag) => flag.as_bool() == .Some(when)
+        .None => false
+    }
+}
+
+/// `{"values": [{"key", "value", "enabled"}]}`, as Postman exports an environment. A flat JSON
+/// object of names and values works as well.
+pub fn parse_postman_env(text: str) -> Vec<Var> {
+    let doc = (try std.json.Value.parse(text)).ok() ?? return []
+    if doc.get_view("values") is .Some(values) { return var_list(values) }
+    let out: Vec<Var> = []
+    if doc is .Object { keys, .. } {
+        for i in 0..keys.len() { out.push(Var { name: keys[i].clone(), value: text_at(doc, keys[i]) }) }
+    }
+    out
+}
+
+priv fn var_list(list: std.json.Value) -> Vec<Var> {
+    let out: Vec<Var> = []
+    for i in 0..list.len() {
+        let .Some(v) = list.at_view(i) else { continue }
+        if is_off(v, "enabled", false) || is_off(v, "disabled", true) { continue }
+        let name = text_at(v, "key")
+        if name.is_empty() { name = text_at(v, "id") }
+        if !name.is_empty() { out.push(Var { name, value: text_at(v, "value") }) }
+    }
+    out
+}
+
+pub fn parse_postman(text: str) -> Collection fails { ParseError } {
+    let whole = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail ParseError { line: 1, detail: "not valid JSON" }
+    }
+    // The Postman API wraps the same document in {"collection": ...}.
+    let doc = match whole.get_view("collection") { .Some(inner) => inner.to_owned(), .None => whole.clone() }
+    let .Some(items) = doc.get_view("item") else {
+        fail ParseError { line: 1, detail: "not a Postman collection: it has no `item` list" }
+    }
+    let out = Collection {}
+    if doc.get_view("info") is .Some(info) { out.name = text_at(info, "name") }
+    if doc.get_view("variable") is .Some(vars) { out.vars = var_list(vars) }
+    let none = std.json.Value.Null
+    let auth = match doc.get_view("auth") { .Some(a) => a.to_owned(), .None => none }
+    let outer = Script {}
+    read_events(doc, mut outer)
+    walk_items(items, "", auth, outer, 0, mut out)?
+    out
+}
+
+priv fn walk_items(items: std.json.Value, folder: str, auth: std.json.Value, outer: Script, depth: u64, mut out: Collection) fails { ParseError } {
+    if depth > 32 { fail ParseError { line: 1, detail: "folders are nested more than 32 deep" } }
+    for i in 0..items.len() {
+        let .Some(item) = items.at_view(i) else { continue }
+        let name = text_at(item, "name")
+        let path = if folder.is_empty() { name } else { "$folder / $name" }
+        let own_auth = item.get_view("auth") ?? auth
+        // A folder's test script runs after every request inside it.
+        let script = Script { checks: outer.checks.clone(), captures: outer.captures.clone(), skipped: outer.skipped.clone() }
+        read_events(item, mut script)
+        if item.get_view("item") is .Some(inner) {
+            walk_items(inner, path, own_auth, script, depth + 1, mut out)?
+            continue
+        }
+        let .Some(request) = item.get_view("request") else { continue }
+        let req = Req { name: path, checks: script.checks, captures: script.captures, skipped: script.skipped, line: out.requests.len() + 1 }
+        read_request(request, own_auth, mut req)
+        out.requests.push(move req)
+    }
+}
+
+priv fn read_events(holder: std.json.Value, mut script: Script) {
+    let .Some(events) = holder.get_view("event") else { return }
+    for i in 0..events.len() {
+        let .Some(event) = events.at_view(i) else { continue }
+        let .Some(body) = event.get_view("script") else { continue }
+        let source = ""
+        if body.get_view("exec") is .Some(exec) {
+            if exec.as_str() is .Some(s) { source = s }
+            for j in 0..(if exec.is_array() { exec.len() } else { 0 }) {
+                if exec.at_view(j) is .Some(line) { source.push(line.as_str() ?? "") }
+                source.push("\n")
+            }
+        }
+        if source.trim().is_empty() { continue }
+        if text_at(event, "listen") != "test" {
+            script.skipped.push("pre-request script")
+            continue
+        }
+        let found = read_script(source)
+        for c in found.checks { script.checks.push(c.clone()) }
+        for v in found.captures { script.captures.push(v.clone()) }
+        for s in found.skipped { script.skipped.push(s.clone()) }
+    }
+}
+
+priv fn read_url(url: std.json.Value) -> str {
+    if url.as_str() is .Some(s) { return s }
+    let raw = text_at(url, "raw")
+    if raw.is_empty() {
+        raw = "${text_at(url, "protocol")}://${joined(url, "host", ".")}/${joined(url, "path", "/")}"
+        if raw.starts_with("://") { raw = raw[3..].clone() }
+    }
+    // `/users/:id` takes its value from the URL's own variable list.
+    if url.get_view("variable") is .Some(vars) {
+        for v in var_list(vars) {
+            raw = raw.replace("/:${v.name}/", "/${v.value}/").replace("/:${v.name}?", "/${v.value}?")
+            if raw.ends_with("/:${v.name}") { raw = "${raw[0..raw.len() - v.name.len() - 1]}${v.value}" }
+        }
+    }
+    raw
+}
+
+priv fn joined(url: std.json.Value, key: str, sep: str) -> str {
+    let .Some(list) = url.get_view(key) else { return "" }
+    if list.as_str() is .Some(s) { return s }
+    let parts: Vec<str> = []
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(p) { parts.push(p.as_str() ?? "") }
+    }
+    std.text.join(parts, sep)
+}
+
+priv fn read_request(request: std.json.Value, inherited: std.json.Value, mut req: Req) {
+    if request.as_str() is .Some(url) {
+        req.url = url
+        return
+    }
+    let method = text_at(request, "method")
+    if !method.is_empty() { req.method = std.text.ascii_upper_str(method) }
+    if request.get_view("url") is .Some(url) { req.url = read_url(url) }
+    if request.get_view("header") is .Some(list) {
+        for v in var_list(list) { req.headers.push(Header { name: v.name.clone(), value: v.value.clone() }) }
+    }
+    let auth = match request.get_view("auth") {
+        .Some(a) => if a.is_null() { inherited.clone() } else { a.to_owned() }
+        .None => inherited.clone()
+    }
+    read_auth(auth, mut req)
+    if request.get_view("body") is .Some(body) { read_body(body, mut req) }
+}
+
+/// One setting of an auth block: a `[{key, value}]` list in v2.1, an object in v2.0.
+priv fn auth_field(auth: std.json.Value, kind: str, key: str) -> str {
+    let .Some(block) = auth.get_view(kind) else { return "" }
+    if block.is_object() { return text_at(block, key) }
+    for v in var_list(block) { if v.name == key { return v.value.clone() } }
+    ""
+}
+
+priv fn read_auth(auth: std.json.Value, mut req: Req) {
+    if !auth.is_object() || header_get(req.headers, "Authorization") is .Some(_) { return }
+    match text_at(auth, "type") {
+        "bearer" => req.headers.push(Header { name: "Authorization", value: "Bearer ${auth_field(auth, "bearer", "token")}" })
+        // Left readable: [[encode_basic]] runs once the variables are filled in.
+        "basic" => req.headers.push(Header { name: "Authorization", value: "Basic ${auth_field(auth, "basic", "username")}:${auth_field(auth, "basic", "password")}" })
+        "apikey" => {
+            let key = auth_field(auth, "apikey", "key")
+            let value = auth_field(auth, "apikey", "value")
+            if auth_field(auth, "apikey", "in") == "query" {
+                req.url.push(if req.url.contains("?") { "&" } else { "?" })
+                req.url.push("$key=$value")
+            } else {
+                req.headers.push(Header { name: key, value })
+            }
+        }
+        "" | "noauth" => ()
+        other => req.skipped.push("`$other` authentication")
+    }
+}
+
+priv fn set_type(mut req: Req, value: str) {
+    if header_get(req.headers, "Content-Type") is .None { req.headers.push(Header { name: "Content-Type", value: value.clone() }) }
+}
+
+/// Percent-encodes a form value but leaves `{{variables}}` for later.
+priv fn form_part(s: str) -> str {
+    if s.contains("{{") { return s.clone() }
+    let out = ""
+    std.enc.push_percent(mut out, s, std.enc.PercentSet.Component)
+    out
+}
+
+priv fn read_body(body: std.json.Value, mut req: Req) {
+    if is_off(body, "disabled", true) { return }
+    match text_at(body, "mode") {
+        "raw" => {
+            req.body = text_at(body, "raw")
+            if body.get_view("options") is .Some(options) {
+                if options.get_view("raw") is .Some(raw) {
+                    if text_at(raw, "language") == "json" { set_type(mut req, "application/json") }
+                }
+            }
+        }
+        "urlencoded" => {
+            let .Some(list) = body.get_view("urlencoded") else { return }
+            let parts = ["${form_part(v.name)}=${form_part(v.value)}" for v in var_list(list)]
+            req.body = std.text.join(parts, "&")
+            set_type(mut req, "application/x-www-form-urlencoded")
+        }
+        "graphql" => {
+            let .Some(g) = body.get_view("graphql") else { return }
+            req.graphql = true
+            req.body = text_at(g, "query").trim().clone()
+            let variables = text_at(g, "variables").trim().clone()
+            if !variables.is_empty() { req.body.push("\n\n$variables") }
+        }
+        "formdata" => {
+            let .Some(list) = body.get_view("formdata") else { return }
+            let boundary = "----bloodreq-form-boundary"
+            for i in 0..list.len() {
+                let .Some(part) = list.at_view(i) else { continue }
+                if is_off(part, "disabled", true) { continue }
+                let name = text_at(part, "key")
+                if text_at(part, "type") == "file" {
+                    req.skipped.push("file upload in form field `$name`")
+                    continue
+                }
+                req.body.push("--$boundary\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n${text_at(part, "value")}\r\n")
+            }
+            req.body.push("--$boundary--\r\n")
+            req.headers.retain { h => !h.name.eq_ignore_ascii_case("Content-Type") }
+            set_type(mut req, "multipart/form-data; boundary=$boundary")
+        }
+        "" => ()
+        other => req.skipped.push("`$other` request body")
+    }
+}

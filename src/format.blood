@@ -1,0 +1,228 @@
+/// Everything bloodreq prints: numbers, JSON, response pages, run tables and curl commands.
+namespace bloodreq
+
+/// Whether to color. Off when stdout isn't a terminal or `NO_COLOR` is set.
+@derive(Copy)
+pub struct Paint { pub on: bool = false }
+
+pub fn Paint.wrap(p: Paint, code: str, text: str) -> str {
+    if p.on { "\x1b[${code}m$text\x1b[0m" } else { text.clone() }
+}
+
+pub fn Paint.status(p: Paint, status: u16, text: str) -> str {
+    let code = if status < 300 { "32" } else if status < 400 { "36" } else if status < 500 { "33" } else { "31" }
+    p.wrap(code, text)
+}
+
+/// `x / 10^digits` with that many decimals, rounded half up.
+priv fn fixed(x: u64, unit: u64, decimals: u64) -> str {
+    let scale: u64 = 1
+    for _ in 0..decimals { scale *= 10 }
+    let n = (x / unit) * scale + ((x % unit) * scale + unit / 2) / unit
+    if decimals == 0 { return "$n" }
+    let frac = "${n % scale}"
+    while frac.len() < decimals { frac = "0$frac" }
+    "${n / scale}.$frac"
+}
+
+/// Nanoseconds as milliseconds: `0.084 ms`, `3.21 ms`, `145 ms`.
+pub fn ms_text(ns: u64) -> str {
+    let decimals: u64 = if ns < 1_000_000 { 3 } else if ns < 100_000_000 { 2 } else { 0 }
+    "${fixed(ns, 1_000_000, decimals)} ms"
+}
+
+pub fn bytes_text(n: u64) -> str {
+    if n < 1024 { return "$n B" }
+    if n < 1_048_576 { return "${fixed(n, 1024, 1)} KiB" }
+    if n < 1_073_741_824 { return "${fixed(n, 1_048_576, 1)} MiB" }
+    "${fixed(n, 1_073_741_824, 2)} GiB"
+}
+
+/// How many characters `s` holds, for lining up columns.
+priv fn width_of(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if (s.byte(i) & 0xC0) != 0x80 { n += 1 } }
+    n
+}
+
+pub fn pad_end(s: str, width: u64) -> str {
+    let out = s.clone()
+    for _ in width_of(s)..std.num.max(width, width_of(s)) { out.push(" ") }
+    out
+}
+
+pub fn pad_start(s: str, width: u64) -> str {
+    let out = ""
+    for _ in width_of(s)..std.num.max(width, width_of(s)) { out.push(" ") }
+    out.push(s)
+    out
+}
+
+/// Replaces control characters, so a response can't send escape sequences to the terminal.
+pub fn printable(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b < 32 && b != '\n' && b != '\t') || b == 127 {
+            if b != '\r' { out.push_str("\u{fffd}") }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Indents JSON by two spaces, or answers `.None` when `text` isn't JSON.
+pub fn pretty_json(text: str) -> Option<str> {
+    let t = text.trim()
+    if t.is_empty() { return .None }
+    (try std.json.format_pretty(t)).ok()
+}
+
+/// Colors text that [[pretty_json]] made: keys blue, strings green, other values yellow.
+pub fn paint_json(p: Paint, text: str) -> str {
+    if !p.on { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(text.len() * 2)
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        let from = i
+        if b == '"' {
+            i += 1
+            while i < text.len() && text.byte(i) != '"' { i += if text.byte(i) == '\\' { 2 } else { 1 } }
+            i = std.num.min(i + 1, text.len())
+            let key = i < text.len() && text.byte(i) == ':'
+            out.push_str(p.wrap(if key { "34" } else { "32" }, text[from..i].clone()))
+        } else if b == ' ' || b == '\n' || b == ',' || b == ':' || b == '{' || b == '}' || b == '[' || b == ']' {
+            out.push_byte(b)
+            i += 1
+        } else {
+            while i < text.len() && text.byte(i) != ',' && text.byte(i) != '\n' && text.byte(i) != ']' && text.byte(i) != '}' { i += 1 }
+            out.push_str(p.wrap("33", text[from..i].clone()))
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+@derive(Copy)
+pub struct ShowOptions {
+    pub paint: Paint = Paint {}
+    pub headers_only: bool = false
+}
+
+/// The status line, timings, headers and body of a response, as the terminal shows it.
+pub fn response_page(r: Resp, options: ShowOptions) -> str {
+    let p = options.paint
+    let out = ""
+    out.push(p.status(r.status, "${r.status} ${reason_phrase(r.status)}".trim()))
+    out.push("  ${ms_text(r.timing.total)}  ${bytes_text(r.wire_bytes)}\n")
+    let phases = "dns ${ms_text(r.timing.dns)} | connect ${ms_text(r.timing.connect)}"
+    if r.timing.tls > 0 { phases.push(" | tls ${ms_text(r.timing.tls)}") }
+    phases.push(" | first byte ${ms_text(r.timing.ttfb)}")
+    out.push(p.wrap("2", phases))
+    out.push("\n\n")
+    for h in r.headers {
+        out.push(p.wrap("34", printable(h.name)))
+        out.push(": ${printable(h.value)}\n")
+    }
+    if options.headers_only || r.body.is_empty() { return out }
+    out.push("\n")
+    match (try std.text.from_utf8_slice(r.body)).ok() {
+        .Some(text) => {
+            match pretty_json(text) {
+                .Some(json) => out.push(paint_json(p, json))
+                .None => out.push(printable(text))
+            }
+        }
+        .None => out.push("(binary body, ${bytes_text(r.body.len())}: use --raw to write it out)")
+    }
+    if !out.ends_with("\n") { out.push("\n") }
+    out
+}
+
+/// `s` as one shell word.
+pub fn shell_quote(s: str) -> str {
+    let plain = !s.is_empty()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let safe = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '/' || b == ':' || b == '=' || b == ',' || b == '@' || b == '%' || b == '+'
+        if !safe { plain = false }
+    }
+    if plain { s.clone() } else { "'${s.replace("'", "'\\''")}'" }
+}
+
+/// The curl command that sends the same request.
+pub fn curl_command(req: Req, follow: bool) -> str {
+    let out = "curl"
+    if follow { out.push(" -L") }
+    if req.method == "HEAD" {
+        out.push(" -I")
+    } else if !(req.method == "GET" && req.body.is_empty()) && !(req.method == "POST" && !req.body.is_empty()) {
+        out.push(" -X ${shell_quote(req.method)}")
+    }
+    out.push(" ${shell_quote(normalize_url(req.url))}")
+    for h in req.headers {
+        // curl drops `Name:` and sends an empty header only for `Name;`.
+        let line = if h.value.is_empty() { "${h.name};" } else { "${h.name}: ${h.value}" }
+        out.push(" \\\n  -H ${shell_quote(line)}")
+    }
+    if !req.body.is_empty() {
+        // Without this curl would label the body as a form.
+        if header_get(req.headers, "Content-Type") is .None { out.push(" \\\n  -H 'Content-Type:'") }
+        out.push(" \\\n  --data-raw ${shell_quote(req.body)}")
+    }
+    out
+}
+
+priv fn clip_text(s: str, max: u64) -> str {
+    if width_of(s) <= max { return s.clone() }
+    let end = s.floor_char_boundary(max - 3)
+    "${s[0..end]}..."
+}
+
+pub fn run_header(p: Paint) -> str {
+    p.wrap("2", "${pad_start("#", 3)}  ${pad_end("RESULT", 6)}  ${pad_end("STATUS", 6)}  ${pad_start("TIME", 10)}  ${pad_start("SIZE", 10)}  ${pad_start("CHECKS", 6)}  REQUEST")
+}
+
+/// One table row, plus a line for each failed check and each thing that was skipped.
+pub fn run_row(p: Paint, n: u64, row: RunRow) -> str {
+    let passed: u64 = 0
+    for c in row.checks { if c.ok { passed += 1 } }
+    let answered = row.status > 0
+    let out = pad_start("$n", 3)
+    out.push("  ${if row.ok { p.wrap("32", "pass  ") } else { p.wrap("1;31", "FAIL  ") }}")
+    let status = pad_end(if answered { "${row.status}" } else { "-" }, 6)
+    out.push("  ${if answered { p.status(row.status, status) } else { status }}")
+    out.push("  ${pad_start(if answered { ms_text(row.total_ns) } else { "-" }, 10)}")
+    out.push("  ${pad_start(if answered { bytes_text(row.bytes) } else { "-" }, 10)}")
+    out.push("  ${pad_start(if row.checks.is_empty() { "-" } else { "$passed/${row.checks.len()}" }, 6)}")
+    out.push("  ${pad_end(row.method, 6)} ${printable(clip_text(row.name, 60))}\n")
+    if !row.error.is_empty() { out.push("       ${p.wrap("31", printable(row.error))}\n") }
+    for c in row.checks {
+        if !c.ok { out.push("       ${p.wrap("31", "failed:")} ${printable(c.text)} (got: ${printable(c.got)})\n") }
+    }
+    for s in row.skipped { out.push("       ${p.wrap("33", "skipped:")} ${printable(clip_text(s, 100))}\n") }
+    out
+}
+
+pub fn run_summary(p: Paint, rows: Vec<RunRow>) -> str {
+    let passed: u64 = 0
+    let checks: u64 = 0
+    let checks_ok: u64 = 0
+    let skipped: u64 = 0
+    let time: u64 = 0
+    for r in rows {
+        if r.ok { passed += 1 }
+        time += r.total_ns
+        skipped += r.skipped.len()
+        for c in r.checks {
+            checks += 1
+            if c.ok { checks_ok += 1 }
+        }
+    }
+    let verdict = "$passed of ${rows.len()} requests passed"
+    let out = "\n${p.wrap(if passed == rows.len() { "32" } else { "1;31" }, verdict)}, $checks_ok of $checks checks, ${ms_text(time)} total"
+    if skipped > 0 { out.push(", $skipped script lines skipped") }
+    out.push("\n")
+    out
+}

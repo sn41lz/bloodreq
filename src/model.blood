@@ -1,0 +1,129 @@
+/// The values every part of bloodreq passes around: a request as written, the checks attached to
+/// it, and the response with its phase timings.
+namespace bloodreq
+
+pub const VERSION: str = "0.1.0"
+
+@derive(Eq, Show, std.Json)
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+/// One request as written in a file or on the command line. `{{variables}}` are still in place;
+/// [[resolve_request]] fills them in.
+@derive(Eq, Show, std.Json)
+pub struct Req {
+    pub name: str = ""
+    /// The `# @name` identifier later requests use to read this one's response.
+    pub id: str = ""
+    pub method: str = "GET"
+    pub url: str = ""
+    pub headers: Vec<Header> = []
+    pub body: str = ""
+    /// A `< ./file` body: read from disk, relative to the request file, when it is loaded.
+    pub body_file: str = ""
+    /// The body is a GraphQL query, optionally followed by a blank line and JSON variables.
+    pub graphql: bool = false
+    pub checks: Vec<Check> = []
+    /// Values to copy out of the response into variables: `name` gets what subject `value` reads.
+    pub captures: Vec<Var> = []
+    /// Script lines that look like tests but that bloodreq can't evaluate. Reported, never hidden.
+    pub skipped: Vec<str> = []
+    pub line: u64 = 0
+}
+
+/// An assertion: `subject op expected`, for example `json.user.id == 42`.
+@derive(Eq, Show, std.Json)
+pub struct Check {
+    pub subject: str
+    pub op: str
+    pub expected: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Var {
+    pub name: str
+    pub value: str
+}
+
+/// A parsed `.http` file or Postman collection.
+@derive(Eq, Show, std.Json)
+pub struct Collection {
+    pub name: str = ""
+    pub vars: Vec<Var> = []
+    pub requests: Vec<Req> = []
+}
+
+/// How long each phase took, in nanoseconds. `ttfb` runs from the last request byte written to
+/// the end of the response head.
+@derive(Copy, Eq, Show)
+pub struct Timing {
+    pub dns: u64 = 0
+    pub connect: u64 = 0
+    pub tls: u64 = 0
+    pub ttfb: u64 = 0
+    pub total: u64 = 0
+}
+
+pub struct Resp {
+    pub status: u16
+    pub minor: u8
+    pub headers: Vec<Header>
+    /// The body after any `Content-Encoding` is undone.
+    pub body: Vec<u8>
+    /// Body bytes as they arrived, before decompression.
+    pub wire_bytes: u64
+    pub timing: Timing
+    /// The URL that answered, which differs from the request's after a redirect.
+    pub url: str
+}
+
+/// The first header called `name`, ignoring case.
+pub fn header_get(headers: Vec<Header>, name: str) -> Option<str> {
+    for h in headers {
+        if h.name.eq_ignore_ascii_case(name) { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+/// The response body as text, with bytes that aren't UTF-8 replaced.
+pub fn Resp.text(r: Resp) -> str { std.text.from_utf8_lossy(r.body) }
+
+pub fn reason_phrase(status: u16) -> str {
+    match status {
+        100 => "Continue"
+        101 => "Switching Protocols"
+        200 => "OK"
+        201 => "Created"
+        202 => "Accepted"
+        204 => "No Content"
+        206 => "Partial Content"
+        301 => "Moved Permanently"
+        302 => "Found"
+        303 => "See Other"
+        304 => "Not Modified"
+        307 => "Temporary Redirect"
+        308 => "Permanent Redirect"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        406 => "Not Acceptable"
+        408 => "Request Timeout"
+        409 => "Conflict"
+        410 => "Gone"
+        413 => "Content Too Large"
+        415 => "Unsupported Media Type"
+        418 => "I'm a teapot"
+        422 => "Unprocessable Content"
+        429 => "Too Many Requests"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        504 => "Gateway Timeout"
+        _ => ""
+    }
+}

@@ -1,0 +1,97 @@
+/// Runs a collection in order and judges each response.
+namespace bloodreq
+
+@derive(Eq, Show, std.Json)
+pub struct RunRow {
+    pub name: str
+    pub method: str
+    pub url: str
+    pub status: u16 = 0
+    pub total_ns: u64 = 0
+    pub bytes: u64 = 0
+    pub ok: bool = false
+    /// Why there was no response, if there wasn't one.
+    pub error: str = ""
+    pub checks: Vec<CheckResult> = []
+    pub skipped: Vec<str> = []
+}
+
+pub struct RunOptions {
+    pub send: SendOptions = SendOptions {}
+    /// Stop after the first request that fails.
+    pub bail: bool = false
+    /// Run only requests whose name contains this.
+    pub only: str = ""
+}
+
+/// Sends every request, calling `on_row` as each one finishes. With no checks of its own a
+/// request passes when its status is below 400.
+pub fn run_collection(c: Collection, mut scope: Scope, options: RunOptions, on_row: (u64, RunRow) -> ()) -> Vec<RunRow>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let rows: Vec<RunRow> = []
+    for req in c.requests {
+        if !options.only.is_empty() && !req.name.contains(options.only) { continue }
+        let row = run_one(req, mut scope, options.send).row
+        on_row(rows.len() + 1, row)
+        let ok = row.ok
+        rows.push(move row)
+        if !ok && options.bail { break }
+    }
+    rows
+}
+
+/// A judged request together with the response it was judged on.
+pub struct RunResult {
+    pub row: RunRow
+    pub resp: Option<Resp> = .None
+    pub captured: Vec<Var> = []
+}
+
+/// Fills in, sends and checks one request. Captured values and, for a request with a `# @name`,
+/// the response itself go into `scope` for later requests.
+pub fn run_one(req: Req, mut scope: Scope, options: SendOptions) -> RunResult
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let row = RunRow { name: req.name.clone(), method: req.method.clone(), url: req.url.clone(), skipped: req.skipped.clone() }
+    let ready = try { resolve_request(req, scope)? } catch {
+        VarError { detail } => {
+            row.error = detail
+            return RunResult { row }
+        }
+    }
+    row.url = ready.url.clone()
+    let resp = try { send(ready, options)? } catch {
+        NetError { detail, .. } => {
+            row.error = detail
+            return RunResult { row }
+        }
+    }
+    row.status = resp.status
+    row.total_ns = resp.timing.total
+    row.bytes = resp.wire_bytes
+    let saved = Saved { status: resp.status, headers: resp.headers.clone(), body: resp.text(), total_ns: resp.timing.total }
+    row.ok = true
+    if ready.checks.is_empty() && resp.status >= 400 {
+        row.ok = false
+        row.checks.push(CheckResult { text: "status < 400", ok: false, got: "${resp.status}" })
+    }
+    for c in ready.checks {
+        let result = run_check(c, saved)
+        if !result.ok { row.ok = false }
+        row.checks.push(result)
+    }
+    let captured: Vec<Var> = []
+    for v in req.captures {
+        match read_subject(v.value, saved) {
+            .Some(value) => {
+                scope.set(v.name, value)
+                captured.push(Var { name: v.name.clone(), value })
+            }
+            .None => {
+                row.ok = false
+                row.checks.push(CheckResult { text: "capture ${v.name} = ${v.value}", ok: false, got: "nothing there" })
+            }
+        }
+    }
+    if !req.id.is_empty() { scope.saved.insert(req.id.clone(), saved) }
+    RunResult { row, resp: .Some(resp), captured }
+}

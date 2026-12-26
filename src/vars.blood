@@ -1,0 +1,257 @@
+/// `{{variable}}` interpolation, `.env` files, and references to earlier responses.
+namespace bloodreq
+
+/// What `{{...}}` can see: plain variables, `.env` entries by themselves for `{{$dotenv X}}`, and
+/// the responses of requests that ran earlier under a `# @name`.
+pub struct Scope {
+    pub vars: Map<str, str> = Map.new()
+    pub dotenv: Map<str, str> = Map.new()
+    pub saved: Map<str, Saved> = Map.new()
+    /// The process's own environment, for `{{$processEnv NAME}}`.
+    pub process: Map<str, str> = Map.new()
+}
+
+pub struct Saved {
+    pub status: u16
+    pub headers: Vec<Header>
+    pub body: str
+    pub total_ns: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct VarError {
+    pub detail: str
+}
+
+priv const MAX_DEPTH: u64 = 12
+
+pub fn Scope.set(mut s: Scope, name: str, value: str) { s.vars.insert(name.clone(), value.clone()) }
+
+/// Adds `vars`, replacing entries that have the same name.
+pub fn Scope.add_all(mut s: Scope, vars: Vec<Var>) {
+    for v in vars { s.vars.insert(v.name.clone(), v.value.clone()) }
+}
+
+/// Adds `.env` entries, which also answer `{{$dotenv NAME}}`.
+pub fn Scope.add_env(mut s: Scope, vars: Vec<Var>) {
+    for v in vars { s.dotenv.insert(v.name.clone(), v.value.clone()) }
+    s.add_all(vars)
+}
+
+pub fn process_vars() -> Vec<Var> needs { std.sys.Env } {
+    let out: Vec<Var> = []
+    for e in std.sys.Env.vars_bytes() {
+        out.push(Var { name: std.text.from_utf8_lossy(e.key), value: std.text.from_utf8_lossy(e.value) })
+    }
+    out
+}
+
+pub fn Scope.add_process(mut s: Scope, vars: Vec<Var>) {
+    for v in vars { s.process.insert(v.name.clone(), v.value.clone()) }
+}
+
+/// Fills in every `{{name}}` in `text`. An unknown name fails: a request must never go out with
+/// a hole in it.
+pub fn interpolate(text: str, scope: Scope) -> str needs { std.sys.Clock, std.sys.Random } fails { VarError } {
+    interpolate_at(text, scope, 0)?
+}
+
+priv fn interpolate_at(text: str, scope: Scope, depth: u64) -> str needs { std.sys.Clock, std.sys.Random } fails { VarError } {
+    if depth > MAX_DEPTH { fail VarError { detail: "variables refer to each other in a circle" } }
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let open = text.find_from("{{", at) ?? break
+        let close = text.find_from("}}", open + 2) ?? break
+        out.push(text[at..open])
+        let name = text[open + 2..close].trim().clone()
+        out.push(lookup(name, scope, depth)?)
+        at = close + 2
+    }
+    out.push(text[at..])
+    out
+}
+
+priv fn lookup(name: str, scope: Scope, depth: u64) -> str needs { std.sys.Clock, std.sys.Random } fails { VarError } {
+    if name.starts_with("$") { return dynamic(name, scope)? }
+    // A variable's value may use others: `@base = {{host}}/v1`.
+    if scope.vars.get_view(name) is .Some(value) { return interpolate_at(value, scope, depth + 1)? }
+    saved_reference(name, scope)?
+}
+
+/// `login.response.body.$.token` or `login.response.headers.Location`, the VS Code REST Client form.
+priv fn saved_reference(name: str, scope: Scope) -> str fails { VarError } {
+    let dot = name.find(".response.") ?? fail VarError { detail: "undefined variable `$name`" }
+    let id = name[0..dot].clone()
+    let what = name[dot + 10..].clone()
+    let .Some(saved) = scope.saved.get_view(id) else {
+        fail VarError { detail: "`$name` needs the response of `$id`, which hasn't run" }
+    }
+    let subject = if what.starts_with("headers.") {
+        "header.${what[8..]}"
+    } else if what == "body" || what == "body.*" {
+        "body"
+    } else if what.starts_with("body.") {
+        "json.${what[5..]}"
+    } else {
+        fail VarError { detail: "can't read `$what` from a response: use body or headers" }
+    }
+    match read_subject(subject, saved) {
+        .Some(value) => value
+        .None => fail VarError { detail: "the response of `$id` has no `$what`" }
+    }
+}
+
+priv fn random_below(n: u64) -> u64 needs { std.sys.Random } fails { VarError } {
+    let bytes = try { std.sys.Random.bytes(8)? } catch {
+        std.os.Errno { .. } => fail VarError { detail: "the system has no random bytes" }
+    }
+    let x: u64 = 0
+    for b in bytes { x = (x << 8) | b.to_u64() }
+    x % n
+}
+
+/// The `{{$...}}` values both editors' clients know.
+priv fn dynamic(expr: str, scope: Scope) -> str needs { std.sys.Clock, std.sys.Random } fails { VarError } {
+    let words = expr.split_whitespace()
+    let arg = words.get(1) ?? ""
+    match words[0] {
+        "$$guid" | "$$uuid" | "$$randomUUID" | "$$random.uuid" => {
+            let id = try { std.Uuid.v4()? } catch {
+                std.os.Errno { .. } => fail VarError { detail: "the system has no random bytes" }
+            }
+            "$id"
+        }
+        "$$timestamp" => "${std.sys.Clock.wall().ns / 1_000_000_000}"
+        "$$isoTimestamp" => std.time.format_rfc3339(std.sys.Clock.wall())
+        "$$randomInt" | "$$random.integer" => {
+            let lo = std.num.parse_u64(arg) ?? 0
+            let hi = std.num.parse_u64(words.get(2) ?? "1000") ?? 1000
+            if hi <= lo { fail VarError { detail: "`$expr`: the upper bound must be above the lower one" } }
+            "${lo + random_below(hi - lo)?}"
+        }
+        "$$processEnv" => scope.process.lookup(arg) ?? fail VarError { detail: "environment variable `$arg` isn't set" }
+        "$$dotenv" => scope.dotenv.lookup(arg) ?? fail VarError { detail: "`$arg` isn't in the .env file" }
+        _ => fail VarError { detail: "unknown dynamic variable `$expr`" }
+    }
+}
+
+/// `req` with every variable filled in, GraphQL wrapped as JSON, and `Basic user:pass` encoded.
+pub fn resolve_request(req: Req, scope: Scope) -> Req needs { std.sys.Clock, std.sys.Random } fails { VarError } {
+    let headers: Vec<Header> = []
+    for h in req.headers {
+        let value = interpolate(h.value, scope)?
+        if h.name.eq_ignore_ascii_case("Authorization") { value = encode_basic(value) }
+        headers.push(Header { name: interpolate(h.name, scope)?, value })
+    }
+    let body = interpolate(req.body, scope)?
+    if req.graphql {
+        body = graphql_payload(body)
+        if header_get(headers, "Content-Type") is .None {
+            headers.push(Header { name: "Content-Type", value: "application/json" })
+        }
+    }
+    let checks: Vec<Check> = []
+    for c in req.checks {
+        checks.push(Check { subject: c.subject.clone(), op: c.op.clone(), expected: interpolate(c.expected, scope)? })
+    }
+    Req { url: interpolate(req.url, scope)?.trim().clone(), headers, body, checks, graphql: false, ..req.clone() }
+}
+
+/// `Basic user:pass` and `Basic user pass` become the base64 the protocol wants; a value that is
+/// already encoded has neither a colon nor a space and stays as it is.
+pub fn encode_basic(value: str) -> str {
+    if value.len() < 6 || !value[0..6].eq_ignore_ascii_case("basic ") { return value.clone() }
+    let cred = value[6..].trim().clone()
+    if !cred.contains(":") {
+        let words = cred.split_whitespace()
+        if words.len() != 2 { return value.clone() }
+        cred = "${words[0]}:${words[1]}"
+    }
+    "Basic ${std.enc.base64_str(cred, std.enc.Base64.Standard)}"
+}
+
+/// Splits a GraphQL body into its query and optional trailing JSON variables, and wraps both.
+pub fn graphql_payload(body: str) -> str {
+    let text = body.replace("\r\n", "\n")
+    let query = text.trim().clone()
+    let variables = ""
+    let at = (try text.rfind("\n\n")).ok()
+    if at is .Some(i) {
+        let tail = text[i..].trim().clone()
+        if tail.starts_with("{") && !text[0..i].trim().is_empty() && (try std.json.Doc.parse(tail)).is_ok() {
+            variables = tail
+            query = text[0..i].trim().clone()
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"query\":")
+    std.json.push_str(mut out, query)
+    if !variables.is_empty() {
+        out.push_str(",\"variables\":")
+        out.push_str(variables)
+    }
+    out.push_str("}")
+    std.text.from_utf8_lossy(out)
+}
+
+/// Reads `KEY=value` lines. Accepts `export`, comments, and single or double quotes; double
+/// quotes understand `\n`, `\t`, `\"` and `\\`. A Postman environment export works too.
+pub fn parse_env(text: str) -> Vec<Var> {
+    if text.trim().starts_with("{") { return parse_postman_env(text) }
+    let out: Vec<Var> = []
+    for raw in text.lines() {
+        let line = raw.trim().clone()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("export ") { line = line[7..].trim().clone() }
+        let eq = line.find("=") ?? continue
+        let name = line[0..eq].trim().clone()
+        if name.is_empty() { continue }
+        out.push(Var { name, value: env_value(line[eq + 1..].trim()) })
+    }
+    out
+}
+
+priv fn env_value(raw: str) -> str {
+    if raw.starts_with("'") {
+        let end = raw.find_from("'", 1) ?? return raw.clone()
+        return raw[1..end].clone()
+    }
+    if raw.starts_with("\"") {
+        let out = std.bytes.Bytes.new()
+        let i: u64 = 1
+        while i < raw.len() {
+            let b = raw.byte(i)
+            if b == '"' { return std.text.from_utf8_lossy(out) }
+            if b == '\\' && i + 1 < raw.len() {
+                i += 1
+                match raw.byte(i) {
+                    'n' => out.push_byte('\n')
+                    't' => out.push_byte('\t')
+                    'r' => out.push_byte('\r')
+                    '"' => out.push_byte('"')
+                    '\\' => out.push_byte('\\')
+                    other => {
+                        out.push_byte('\\')
+                        out.push_byte(other)
+                    }
+                }
+            } else {
+                out.push_byte(b)
+            }
+            i += 1
+        }
+        return raw.clone()
+    }
+    // An unquoted value ends at a ` #` comment.
+    let hash = raw.find(" #") ?? raw.len()
+    raw[0..hash].trim().clone()
+}
+
+/// `name=value` from `--var`.
+pub fn parse_var(text: str) -> Option<Var> {
+    let eq = text.find("=") ?? return .None
+    let name = text[0..eq].trim().clone()
+    if name.is_empty() { return .None }
+    .Some(Var { name, value: text[eq + 1..].clone() })
+}

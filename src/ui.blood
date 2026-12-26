@@ -1,0 +1,234 @@
+/// `bloodreq ui`: one page and a small JSON API on loopback. Requests are sent by this process, not
+/// by the browser, so CORS never applies.
+///
+/// A local server that sends arbitrary requests is a target for other web pages, so every call is
+/// checked: the `Host` must be this machine (which stops DNS rebinding), and `/api` calls must
+/// carry a header a foreign page can't send without a preflight that is never granted.
+namespace bloodreq
+
+pub struct UiConfig {
+    /// A folder of request files, or a single file.
+    pub dir: str = "."
+    pub env: Vec<Var> = []
+    /// This process's environment. Only `{{$processEnv NAME}}` reads it; the page never gets it.
+    pub process: Vec<Var> = []
+    /// Where recent requests are kept; empty keeps them in memory only.
+    pub history_path: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HistoryEntry {
+    pub at_ms: i64
+    /// The request as written: variables stay as `{{names}}`, so their values aren't stored.
+    pub req: Req
+    pub status: u16
+    pub total_ns: u64
+    pub bytes: u64
+    pub error: str
+}
+
+@derive(std.Json)
+priv struct UiFile {
+    path: str
+    error: str
+    collection: Collection
+}
+
+@derive(std.Json)
+priv struct UiState {
+    version: str
+    dir: str
+    files: Vec<UiFile>
+    env: Vec<Var>
+    history: Vec<HistoryEntry>
+}
+
+@derive(std.Json)
+pub struct UiCall {
+    pub req: Req
+    pub vars: Vec<Var> = []
+    pub follow: bool = false
+    pub timeout_ms: u64 = 30_000
+}
+
+@derive(Copy, std.Json)
+priv struct UiTiming { dns: u64, connect: u64, tls: u64, ttfb: u64, total: u64 }
+
+@derive(std.Json)
+priv struct UiReply {
+    row: RunRow
+    reason: str = ""
+    headers: Vec<Header> = []
+    body: str = ""
+    is_json: bool = false
+    /// The body isn't text, or was cut to fit the page.
+    note: str = ""
+    timing: UiTiming
+    captured: Vec<Var> = []
+}
+
+@derive(std.Json)
+priv struct UiCurl { curl: str, error: str }
+
+priv struct UiMemory {
+    history: Vec<HistoryEntry>
+    /// Responses by `# @name`, for `{{login.response.body.$.token}}`.
+    saved: Map<str, Saved>
+}
+
+priv const HISTORY_MAX: u64 = 100
+priv const BODY_SHOWN_MAX: u64 = 4_194_304
+
+priv fn reply_json<T: std.Json>(value: T) -> http.Outcome {
+    http.Outcome.Reply(http.Response.text(200, std.json.encode(value)).with_content_type("application/json").with_header("Cache-Control", "no-store"))
+}
+
+priv fn refuse(status: u16, why: str) -> http.Outcome {
+    http.Outcome.Reply(http.Response.text(status, "$why\n"))
+}
+
+/// Whether `host` (a `Host` header) names this machine's loopback address.
+pub fn is_local_host(host: str) -> bool {
+    let colon = host.rfind(":") ?? host.len()
+    let name = host[0..colon].clone()
+    name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost")
+}
+
+priv fn load_history(path: str) -> Vec<HistoryEntry> needs { std.sys.Fs } {
+    if path.is_empty() { return [] }
+    let text = std.sys.Fs.read_text(path) ?? return []
+    std.json.decode<Vec<HistoryEntry>>(text) ?? []
+}
+
+/// Best effort: a history that can't be written must not fail the request it records.
+priv fn store_history(path: str, entries: Vec<HistoryEntry>) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".") ?? ()
+    std.sys.Fs.write(path, std.bytes.of_str(std.json.encode(entries))) ?? ()
+}
+
+priv fn read_files(dir: str) -> Vec<UiFile> needs { std.sys.Fs } {
+    let out: Vec<UiFile> = []
+    let is_file = dir.ends_with(".http") || dir.ends_with(".rest") || dir.ends_with(".json")
+    let paths: Vec<str> = if is_file { [dir.clone()] } else { find_collections(dir) }
+    for path in paths {
+        let full = if is_file { path.clone() } else { std.path.join(dir, path) }
+        let file = try { UiFile { path: path.clone(), error: "", collection: load_collection(full)? } } catch {
+            LoadError { detail } => UiFile { path: path.clone(), error: detail, collection: Collection {} }
+        }
+        out.push(file)
+    }
+    out
+}
+
+priv fn ui_memory(config: UiConfig) -> std.sync.Shared<std.sync.Mutex<UiMemory>> needs { std.sys.Fs } {
+    std.sync.Shared.new_mutex(UiMemory { history: load_history(config.history_path), saved: Map.new() })
+}
+
+pub layer UiWorker(move config: UiConfig): http.WorkerHandler needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let memory: std.sync.Shared<std.sync.Mutex<UiMemory>> = ui_memory(config)
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if !is_local_host(req.header("Host") ?? "") { return refuse(403, "bloodreq only answers on localhost") }
+        if meta.route_id == 1 {
+            return http.Outcome.Reply(http.Response.text(200, PAGE.clone())
+                .with_content_type("text/html; charset=utf-8")
+                .with_header("Cache-Control", "no-store")
+                .with_header("X-Frame-Options", "DENY")
+                .with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"))
+        }
+        if req.header("X-Bloodreq") != .Some("1") { return refuse(403, "missing X-Bloodreq header") }
+        match meta.route_id {
+            2 => reply_json(UiState {
+                version: VERSION, dir: config.dir.clone(), files: read_files(config.dir), env: config.env.clone()
+                history: std.sync.Shared.with_mutex(memory, { m => m.history.clone() })
+            })
+            3 => {
+                let call: UiCall = try { std.json.decode_bytes(req.body_bytes())? } catch {
+                    std.json.Bad { .. } => return refuse(400, "bad request body")
+                }
+                let scope = ui_scope(config, call, std.sync.Shared.with_mutex(memory, { m => m.saved.clone() }))
+                // The lock isn't held while the request is out, so slow servers don't queue up.
+                let result = run_one(call.req, mut scope, SendOptions { timeout_ms: std.num.clamp(call.timeout_ms, 1, 600_000), follow: call.follow })
+                let entry = HistoryEntry {
+                    at_ms: std.sys.Clock.wall().ns / 1_000_000, req: call.req.clone(), status: result.row.status
+                    total_ns: result.row.total_ns, bytes: result.row.bytes, error: result.row.error.clone()
+                }
+                std.sync.Shared.with_mutex(memory, { mut m =>
+                    m.history.push(entry.clone())
+                    if m.history.len() > HISTORY_MAX { m.history = m.history[m.history.len() - HISTORY_MAX..].to_vec() }
+                    if scope.saved.lookup(call.req.id) is .Some(s) { m.saved.insert(call.req.id.clone(), s) }
+                    store_history(config.history_path, m.history)
+                })
+                reply_json(ui_reply(result))
+            }
+            4 => {
+                let call: UiCall = try { std.json.decode_bytes(req.body_bytes())? } catch {
+                    std.json.Bad { .. } => return refuse(400, "bad request body")
+                }
+                let scope = ui_scope(config, call, std.sync.Shared.with_mutex(memory, { m => m.saved.clone() }))
+                let made = try { UiCurl { curl: curl_command(resolve_request(call.req, scope)?, call.follow), error: "" } } catch {
+                    VarError { detail } => UiCurl { curl: "", error: detail }
+                }
+                reply_json(made)
+            }
+            5 => {
+                std.sync.Shared.with_mutex(memory, { mut m =>
+                    m.history = []
+                    store_history(config.history_path, m.history)
+                })
+                http.Outcome.Reply(http.Response.no_content())
+            }
+            _ => refuse(404, "not found")
+        }
+    }
+}
+
+priv fn ui_scope(config: UiConfig, call: UiCall, move saved: Map<str, Saved>) -> Scope {
+    let scope = Scope { saved }
+    scope.add_process(config.process)
+    scope.add_env(config.env)
+    scope.add_all(call.vars)
+    scope
+}
+
+priv fn ui_reply(move r: RunResult) -> UiReply {
+    let .Some(resp) = r.resp else { return UiReply { row: r.row, timing: UiTiming { dns: 0, connect: 0, tls: 0, ttfb: 0, total: 0 } } }
+    let t = resp.timing
+    let out = UiReply {
+        row: r.row, reason: reason_phrase(resp.status), headers: resp.headers.clone(), captured: r.captured
+        timing: UiTiming { dns: t.dns, connect: t.connect, tls: t.tls, ttfb: t.ttfb, total: t.total }
+    }
+    let text = (try std.text.from_utf8_slice(resp.body)).ok() ?? {
+        out.note = "Binary body, ${bytes_text(resp.body.len())}. Use `bloodreq GET <url> --raw` to save it."
+        return out
+    }
+    if text.len() > BODY_SHOWN_MAX {
+        out.note = "Showing the first 4 MiB of ${bytes_text(text.len())}."
+        out.body = text[0..text.floor_char_boundary(BODY_SHOWN_MAX)].clone()
+        return out
+    }
+    match pretty_json(text) {
+        .Some(json) => {
+            out.is_json = true
+            out.body = json
+        }
+        .None => out.body = text
+    }
+    out
+}
+
+/// Routes for the reactor. Every one runs on the worker pool: they read files or wait on the network.
+pub layer UiRoutes: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/", 1, .Worker {})?
+        b.add_with_plan(.Get, "/api/state", 2, .Worker {})?
+        b.add_with_plan(.Post, "/api/send", 3, .Worker {})?
+        b.add_with_plan(.Post, "/api/curl", 4, .Worker {})?
+        b.add_with_plan(.Post, "/api/history/clear", 5, .Worker {})?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        refuse(404, "not found")
+    }
+}

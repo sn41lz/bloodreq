@@ -1,0 +1,68 @@
+/// Finding and reading request files on disk.
+namespace bloodreq
+
+/// A file that couldn't be used, with a message that names it.
+@derive(Eq, Show)
+pub struct LoadError {
+    pub detail: str
+}
+
+priv fn describe_file_error(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "no such file"
+        .Denied => "permission denied"
+        .IsDir => "is a directory"
+        _ => "can't be read"
+    }
+}
+
+pub fn read_file(path: str) -> str needs { std.sys.Fs } fails { LoadError } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail LoadError { detail: "$path: ${describe_file_error(kind)}" }
+        std.Malformed { .. } => fail LoadError { detail: "$path: not UTF-8 text" }
+    }
+}
+
+/// Reads a `.http` file or a Postman collection, telling them apart by content, and brings in
+/// `< ./file` bodies.
+pub fn load_collection(path: str) -> Collection needs { std.sys.Fs } fails { LoadError } {
+    let text = read_file(path)?
+    let out = try { if text.trim().starts_with("{") { parse_postman(text)? } else { parse_http(text)? } } catch {
+        ParseError { line, detail } => fail LoadError { detail: "$path:$line: $detail" }
+    }
+    let dir = std.path.parent(path) ?? "."
+    for i in 0..out.requests.len() {
+        let file = out.requests[i].body_file.clone()
+        if file.is_empty() { continue }
+        let full = if file.starts_with("/") { file } else { std.path.join(dir, file) }
+        out.requests[i].body = read_file(full)?
+    }
+    if out.name.is_empty() { out.name = path.clone() }
+    out
+}
+
+priv const MAX_FILES: u64 = 500
+
+/// Every `.http`, `.rest` and Postman `.json` file under `dir`, sorted, skipping hidden folders
+/// and `node_modules`. Paths are relative to `dir`.
+pub fn find_collections(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    scan_dir(dir, "", 0, mut out)
+    out
+}
+
+priv fn scan_dir(root: str, rel: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > 8 { return }
+    let here = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
+    let entries = std.sys.Fs.list(here) ?? return
+    for e in entries {
+        if out.len() >= MAX_FILES { return }
+        if e.name.starts_with(".") || e.name == "node_modules" { continue }
+        let path = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+        if e.kind is .Dir {
+            scan_dir(root, path, depth + 1, mut out)
+        } else if e.name.ends_with(".http") || e.name.ends_with(".rest") || e.name.ends_with("postman_collection.json") {
+            out.push(path)
+        }
+    }
+}

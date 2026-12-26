@@ -1,0 +1,229 @@
+/// The load tester: a fixed number of requests over a fixed number of connections, one task per
+/// connection, all inside one task scope.
+namespace bloodreq
+
+@derive(Copy)
+pub struct BenchOptions {
+    pub requests: u64 = 200
+    pub concurrency: u64 = 16
+    pub timeout_ms: u64 = 30_000
+    pub keep_alive: bool = true
+}
+
+/// What one worker saw. Latencies are nanoseconds from the start of a request (including the
+/// dial, when it needed one) to the last body byte.
+priv struct Tally {
+    latencies: Vec<u64> = []
+    statuses: Map<u16, u64> = Map.new()
+    errors: Map<str, u64> = Map.new()
+    body_bytes: u64 = 0
+    connections: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct StatusCount { pub status: u16, pub count: u64 }
+
+@derive(Eq, Show)
+pub struct ErrorCount { pub detail: str, pub count: u64 }
+
+pub struct BenchReport {
+    pub url: str
+    pub requests: u64
+    pub concurrency: u64
+    pub elapsed_ns: u64
+    /// Sorted.
+    pub latencies: Vec<u64>
+    pub statuses: Vec<StatusCount>
+    pub errors: Vec<ErrorCount>
+    pub body_bytes: u64
+    pub connections: u64
+}
+
+/// The nearest-rank percentile of sorted `xs`: the smallest value at least `permille`/10 percent
+/// of the samples don't exceed.
+pub fn percentile(xs: Vec<u64>, permille: u64) -> u64 {
+    if xs.is_empty() { return 0 }
+    let rank = (xs.len() * permille + 999) / 1000
+    xs[std.num.max(rank, 1) - 1]
+}
+
+priv fn add_count<K: std.Eq + std.Hash + std.Clone>(mut m: Map<K, u64>, key: K, n: u64) {
+    let had = m.lookup(key) ?? 0
+    m.insert(key.clone(), had + n)
+}
+
+/// Sends requests until the shared counter runs out. One connection at a time, reused while the
+/// server allows it.
+priv fn bench_worker(target: Target, roots: Option<std.sync.Shared<tls.TrustStore>>, request: std.bytes.Bytes, method: str, next: std.sync.Atomic<u64>, options: BenchOptions) -> Tally
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let tally = Tally {}
+    let rx = std.bytes.Bytes.with_capacity(65_536)
+    let body = std.bytes.Bytes.with_capacity(65_536)
+    let head_only = method == "HEAD"
+    let repeatable = method == "GET" || head_only
+    let timeout = options.timeout_ms * 1_000_000
+    // Set when a request that was already counted has to go out again on a new connection.
+    let carry: Option<u64> = .None
+    while true {
+        let started = match carry {
+            .Some(at) => at
+            .None => {
+                if next.fetch_add(1, .Relaxed) >= options.requests { return tally }
+                std.sys.Clock.now()
+            }
+        }
+        carry = .None
+        let timing = Timing {}
+        let sock = match move (try dial(target, roots, started + timeout, mut timing)) {
+            .Ok(s) => s
+            .Err(NetError { detail, .. }) => {
+                add_count(mut tally.errors, detail, 1)
+                continue
+            }
+        }
+        tally.connections += 1
+        let reused = false
+        while true {
+            let ended = match (try exchange(mut sock, request, head_only, started + timeout, mut rx, mut body)) {
+                .Ok(head) => {
+                    tally.latencies.push(std.sys.Clock.now() - started)
+                    tally.body_bytes += body.len()
+                    add_count(mut tally.statuses, head.status, 1)
+                    !(head.keep_alive && options.keep_alive)
+                }
+                .Err(NetError { kind, detail }) => {
+                    // A server may close an idle connection just as we reuse it. If nothing came
+                    // back, a GET is safe to send once more, and its clock keeps running.
+                    if reused && repeatable && rx.is_empty() && (kind == "read" || kind == "write") {
+                        carry = .Some(started)
+                    } else {
+                        add_count(mut tally.errors, detail, 1)
+                    }
+                    true
+                }
+            }
+            if ended { break }
+            if next.fetch_add(1, .Relaxed) >= options.requests {
+                sock.close()
+                return tally
+            }
+            started = std.sys.Clock.now()
+            reused = true
+        }
+        sock.close()
+    }
+    tally
+}
+
+/// Runs the load test. One request goes out first so a wrong URL fails with a clear message
+/// instead of `n` identical errors; it isn't part of the numbers.
+pub fn bench(req: Req, options: BenchOptions) -> BenchReport
+    needs { std.tasks.Tasks, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { NetError } {
+    let url = parse_target(req.url)?
+    let target = resolve(url)?
+    let roots = load_roots(url)?
+    defer release_roots(move roots)
+    let request = request_bytes(req.method, url, req.headers, req.body, options.keep_alive)?
+    let next = std.sync.Atomic.new<u64>(0)
+    {
+        let probe_timing = Timing {}
+        let rx = std.bytes.Bytes.new()
+        let body = std.bytes.Bytes.new()
+        let deadline = std.sys.Clock.now() + options.timeout_ms * 1_000_000
+        let sock = dial(target, roots, deadline, mut probe_timing)?
+        defer sock.close()
+        let _ = exchange(mut sock, request, req.method == "HEAD", deadline, mut rx, mut body)?
+    }
+    let workers = std.num.min(options.concurrency, options.requests)
+    let started = std.sys.Clock.now()
+    let tallies = std.tasks.for_n_bounded(workers, workers) { _ => bench_worker(target, roots, request, req.method, next, options) }
+    let elapsed_ns = std.sys.Clock.now() - started
+    merge_tallies(tallies, http.url_text(url), options, workers, elapsed_ns)
+}
+
+priv fn merge_tallies(tallies: Vec<Tally>, url: str, options: BenchOptions, workers: u64, elapsed_ns: u64) -> BenchReport {
+    let latencies: Vec<u64> = []
+    let statuses: Map<u16, u64> = Map.new()
+    let errors: Map<str, u64> = Map.new()
+    let body_bytes: u64 = 0
+    let connections: u64 = 0
+    for t in tallies {
+        for x in t.latencies { latencies.push(x) }
+        body_bytes += t.body_bytes
+        connections += t.connections
+        for k in t.statuses.keys_view() { add_count(mut statuses, k, t.statuses.lookup(k) ?? 0) }
+        for k in t.errors.keys_view() { add_count(mut errors, k, t.errors.lookup(k) ?? 0) }
+    }
+    latencies.sort()
+    let status_rows = [StatusCount { status: k, count: statuses.lookup(k) ?? 0 } for k in statuses.keys_view()]
+    status_rows.sort_by { a, b => a.status.cmp(b.status) }
+    let error_rows = [ErrorCount { detail: k.clone(), count: errors.lookup(k) ?? 0 } for k in errors.keys_view()]
+    error_rows.sort_by { a, b => b.count.cmp(a.count) }
+    BenchReport {
+        url: url.clone(), requests: options.requests, concurrency: workers, elapsed_ns
+        latencies, statuses: status_rows, errors: error_rows, body_bytes, connections
+    }
+}
+
+/// Requests that got no response. Error statuses aren't counted: they are answers, and the page
+/// lists them by status.
+pub fn BenchReport.failed(r: BenchReport) -> u64 {
+    let n: u64 = 0
+    for e in r.errors { n += e.count }
+    n
+}
+
+/// Completed requests per second.
+pub fn BenchReport.rate(r: BenchReport) -> f64 {
+    if r.elapsed_ns == 0 { return 0.0 }
+    r.latencies.len().to_f64() * 1_000_000_000.0 / r.elapsed_ns.to_f64()
+}
+
+priv const BAR_WIDTH: u64 = 32
+priv const BUCKETS: u64 = 8
+
+/// How latencies spread between the fastest and p99, in equal steps; the last row holds the rest.
+priv fn histogram(p: Paint, xs: Vec<u64>) -> str {
+    let out = ""
+    if xs.len() < 20 { return out }
+    let low = xs[0]
+    let step = std.num.max((percentile(xs, 990) - low) / BUCKETS, 1)
+    let counts: Vec<u64> = Vec.filled(BUCKETS + 1, 0)
+    for x in xs { counts[std.num.min((x - low) / step, BUCKETS)] += 1 }
+    let most: u64 = 1
+    for c in counts { most = std.num.max(most, c) }
+    for i in 0..=BUCKETS {
+        if i == BUCKETS && counts[i] == 0 { continue }
+        let label = if i == BUCKETS { "over ${ms_text(low + step * BUCKETS)}" } else { "to ${ms_text(low + step * (i + 1))}" }
+        let bar = ""
+        for _ in 0..(counts[i] * BAR_WIDTH + most - 1) / most { bar.push("#") }
+        out.push("  ${pad_start(label, 16)}  ${pad_end(bar, BAR_WIDTH)}  ${counts[i]}\n")
+    }
+    "\n${p.wrap("2", "Distribution")}\n$out"
+}
+
+pub fn bench_page(p: Paint, r: BenchReport) -> str {
+    let out = "${r.requests} requests to ${r.url} over ${r.concurrency} connections\n\n"
+    let xs = r.latencies
+    let rate = ""
+    std.text.push_f64(mut rate, r.rate(), 0)
+    let seconds = r.elapsed_ns.to_f64() / 1_000_000_000.0
+    let per_second = if r.elapsed_ns == 0 { 0 } else { (r.body_bytes.to_f64() / seconds).to_u64() }
+    out.push("  Requests/s   ${p.wrap("1", rate)}\n")
+    out.push("  Elapsed      ${ms_text(r.elapsed_ns)}\n")
+    out.push("  Throughput   ${bytes_text(per_second)}/s (${bytes_text(r.body_bytes)} of response bodies)\n")
+    out.push("  Connections  ${r.connections} opened\n")
+    if !xs.is_empty() {
+        out.push("\n${p.wrap("2", "Latency")}\n")
+        out.push("  min  ${pad_start(ms_text(xs[0]), 10)}\n")
+        out.push("  p50  ${pad_start(ms_text(percentile(xs, 500)), 10)}\n")
+        out.push("  p95  ${pad_start(ms_text(percentile(xs, 950)), 10)}\n")
+        out.push("  p99  ${pad_start(ms_text(percentile(xs, 990)), 10)}\n")
+        out.push("  max  ${pad_start(ms_text(xs[xs.len() - 1]), 10)}\n")
+        out.push(histogram(p, xs))
+    }
+    out.push("\n${p.wrap("2", "Responses")}\n")
+    for s in r.statuses { out.push("  ${p.status(s.status, "${s.status}")}  ${s.count}\n") }
+    for e in r.errors { out.push("  ${p.wrap("31", "error")}  ${e.count}  ${printable(e.detail)}\n") }
+    out
+}

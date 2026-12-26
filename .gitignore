@@ -1,0 +1,12 @@
+# Build output
+/bloodreq
+/.blood/
+*.o
+*.dSYM/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+.DS_Store

@@ -1,0 +1,294 @@
+/// Reads the common one-line assertions out of JetBrains and Postman test scripts. There is no
+/// JavaScript engine here: a line this file doesn't recognize is reported as skipped.
+namespace bloodreq
+
+/// What a script turned into.
+pub struct Script {
+    pub checks: Vec<Check> = []
+    pub captures: Vec<Var> = []
+    pub skipped: Vec<str> = []
+}
+
+/// The position after the parenthesis that closes the one at `open`, minding strings.
+priv fn close_paren(s: str, open: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let quote: u8 = 0
+    let i = open
+    while i < s.len() {
+        let b = s.byte(i)
+        if quote != 0 {
+            if b == '\\' { i += 1 } else if b == quote { quote = 0 }
+        } else if b == '"' || b == '\'' || b == '`' {
+            quote = b
+        } else if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            depth -= 1
+            if depth == 0 { return .Some(i + 1) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Splits call arguments on commas that aren't inside strings or brackets.
+priv fn split_args(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let quote: u8 = 0
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if quote != 0 {
+            if b == '\\' { i += 1 } else if b == quote { quote = 0 }
+        } else if b == '"' || b == '\'' || b == '`' {
+            quote = b
+        } else if b == '(' || b == '[' || b == '{' {
+            depth += 1
+        } else if (b == ')' || b == ']' || b == '}') && depth > 0 {
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            out.push(s[from..i].trim().clone())
+            from = i + 1
+        }
+        i += 1
+    }
+    out.push(s[from..].trim().clone())
+    out
+}
+
+/// A JavaScript literal as the JSON text a [[Check]] compares against. Anything computed is refused.
+priv fn literal(js: str) -> Option<str> {
+    let s = js.trim().clone()
+    if s.len() >= 2 && (s.starts_with("'") || s.starts_with("\"")) && s.byte(s.len() - 1) == s.byte(0) {
+        let inner = s[1..s.len() - 1].clone()
+        if s.starts_with("\"") { return if (try std.json.Value.parse(s)).is_ok() { .Some(s) } else { .None } }
+        if inner.contains("\\") || inner.contains("'") { return .None }
+        return .Some(std.json.encode(inner))
+    }
+    if (try std.json.Value.parse(s)).is_ok() { .Some(s) } else { .None }
+}
+
+/// Where a JavaScript expression reads from, as a [[Check]] subject. `json_names` are variables
+/// the script set to the parsed response.
+priv fn subject_of(js: str, json_names: Vec<str>) -> Option<str> {
+    let s = js.trim().clone()
+    match s {
+        "response.status" | "pm.response.code" | "pm.response.status" | "responseCode.code" => return if s == "pm.response.status" { .None } else { .Some("status") }
+        "pm.response.responseTime" | "responseTime" => return .Some("time")
+        "pm.response.text()" | "responseBody" => return .Some("body")
+        "response.contentType.mimeType" => return .Some("header.Content-Type")
+        _ => ()
+    }
+    for prefix in ["pm.response.headers.get(", "response.headers.valueOf("] {
+        if s.starts_with(prefix) && s.ends_with(")") {
+            let name = literal(s[prefix.len()..s.len() - 1]) ?? return .None
+            let plain: str = std.json.decode(name) ?? return .None
+            return .Some("header.$plain")
+        }
+    }
+    let roots: Vec<str> = ["pm.response.json()", "response.body"]
+    for n in json_names { roots.push(n.clone()) }
+    for root in roots {
+        if !s.starts_with(root) { continue }
+        let rest = s[root.len()..].clone()
+        if rest.is_empty() { return .Some("json") }
+        if !rest.starts_with(".") && !rest.starts_with("[") { continue }
+        if rest.contains("(") || rest.contains(" ") || parse_path(rest) is .None { return .None }
+        return .Some("json$rest")
+    }
+    .None
+}
+
+/// Names bound by `const data = pm.response.json()` and the like.
+priv fn json_names(script: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in script.replace(";", "\n").lines() {
+        let line = raw.trim().clone()
+        for keyword in ["var ", "let ", "const "] {
+            if !line.starts_with(keyword) { continue }
+            let eq = line.find("=") ?? continue
+            let value = line[eq + 1..].trim().clone()
+            if value == "pm.response.json()" || value == "response.body" || value == "JSON.parse(responseBody)" {
+                out.push(line[keyword.len()..eq].trim().clone())
+            }
+        }
+    }
+    out
+}
+
+/// `LHS === RHS` from `client.assert(...)`.
+priv fn comparison(expr: str, names: Vec<str>) -> Option<Check> {
+    for op in ["===", "!==", "==", "!=", "<=", ">=", "<", ">"] {
+        let at = expr.find(op) ?? continue
+        let subject = subject_of(expr[0..at], names) ?? return .None
+        let expected = literal(expr[at + op.len()..]) ?? return .None
+        let plain = if op == "===" { "==" } else if op == "!==" { "!=" } else { op }
+        return .Some(Check { subject, op: plain.clone(), expected })
+    }
+    if subject_of(expr, names) is .Some(subject) { return .Some(Check { subject, op: "exists" }) }
+    .None
+}
+
+/// `pm.expect(value)` followed by a chai chain such as `.to.eql(1)`.
+priv fn expectation(value: str, chain: str, names: Vec<str>) -> Option<Check> {
+    let subject = subject_of(value, names) ?? return .None
+    let c = chain.trim().clone()
+    let negated = false
+    for word in [".to", ".not", ".be", ".deep", ".have", ".that", ".is", ".to", ".be", ".not", ".be"] {
+        let boundary = c.len() > word.len() && c.byte(word.len()) == '.'
+        if c.starts_with(word) && boundary {
+            if word == ".not" { negated = !negated }
+            c = c[word.len()..].clone()
+        }
+    }
+    let open = c.find("(") ?? c.len()
+    let verb = c[0..open].trim().clone()
+    let arg = if open < c.len() && c.ends_with(")") { c[open + 1..c.len() - 1].clone() } else { "" }
+    let made: Check = match verb {
+        ".eql" | ".equal" | ".equals" | ".eq" => Check { subject, op: if negated { "!=" } else { "==" }, expected: literal(arg) ?? return .None }
+        ".true" | ".false" | ".null" => Check { subject, op: if negated { "!=" } else { "==" }, expected: verb[1..].clone() }
+        ".exist" => Check { subject, op: if negated { "missing" } else { "exists" } }
+        ".undefined" => Check { subject, op: if negated { "exists" } else { "missing" } }
+        ".below" | ".lessThan" => Check { subject, op: if negated { ">=" } else { "<" }, expected: literal(arg) ?? return .None }
+        ".above" | ".greaterThan" => Check { subject, op: if negated { "<=" } else { ">" }, expected: literal(arg) ?? return .None }
+        ".include" | ".includes" | ".contain" => {
+            if negated { return .None }
+            Check { subject, op: "contains", expected: literal(arg) ?? return .None }
+        }
+        _ => return .None
+    }
+    .Some(made)
+}
+
+/// `pm.response.to.have.status(200)` and its siblings.
+priv fn response_chain(chain: str) -> Option<Check> {
+    let open = chain.find("(") ?? chain.len()
+    let arg = if open < chain.len() && chain.ends_with(")") { chain[open + 1..chain.len() - 1].clone() } else { "" }
+    match chain[0..open] {
+        "have.status" => {
+            let code = std.num.parse_u64(arg.trim()) ?? return .None
+            .Some(Check { subject: "status", op: "==", expected: "$code" })
+        }
+        "have.header" => {
+            let args = split_args(arg)
+            let name: str = std.json.decode(literal(args[0]) ?? return .None) ?? return .None
+            if args.len() == 1 { return .Some(Check { subject: "header.$name", op: "exists" }) }
+            .Some(Check { subject: "header.$name", op: "==", expected: literal(args[1]) ?? return .None })
+        }
+        "be.ok" => .Some(Check { subject: "status", op: "==", expected: "200" })
+        "be.json" => .Some(Check { subject: "json", op: "exists" })
+        _ => .None
+    }
+}
+
+/// The end of a chained call that starts at `from`: the first `;`, line break or closing brace
+/// outside parentheses.
+priv fn chain_end(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '(' {
+            i = close_paren(s, i) ?? return s.len()
+            continue
+        }
+        if b == ';' || b == '}' || b == ')' || b == ',' { return i }
+        if b == '\n' {
+            // A chain may go on at the start of the next line.
+            if !s[i..].trim().starts_with(".") { return i }
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn squash(s: str) -> str {
+    let out = ""
+    for w in s.split_whitespace() {
+        if !out.is_empty() { out.push(" ") }
+        out.push(w)
+    }
+    out
+}
+
+priv fn has_flow(script: str) -> bool {
+    for word in ["if (", "if(", "for (", "for(", "while (", "while(", ".forEach(", " ? "] {
+        if script.contains(word) { return true }
+    }
+    false
+}
+
+/// Reads every assertion and `set` call in `script`.
+pub fn read_script(source: str) -> Script {
+    let kept: Vec<str> = []
+    for line in source.lines() {
+        if !line.trim().starts_with("//") { kept.push(line.clone()) }
+    }
+    let script = std.text.join(kept, "\n")
+    let out = Script {}
+    let names = json_names(script)
+    // Whether a branch runs depends on JavaScript, so nothing in such a script can be trusted.
+    let flow = has_flow(script)
+    let i: u64 = 0
+    while i < script.len() {
+        let best: u64 = script.len()
+        let which = ""
+        for start in ["pm.expect(", "pm.response.to.", "client.assert(", "pm.environment.set(", "pm.collectionVariables.set(", "pm.globals.set(", "client.global.set(", "tests["] {
+            let at = script.find_from(start, i) ?? continue
+            if at < best {
+                best = at
+                which = start.clone()
+            }
+        }
+        if which.is_empty() { break }
+        let at = best
+        let end = script.len()
+        if which == "pm.response.to." {
+            end = chain_end(script, at)
+            let found: Option<Check> = if flow { .None } else { response_chain(squash(script[at + which.len()..end])) }
+            match found {
+                .Some(c) => out.checks.push(c)
+                .None => out.skipped.push(squash(script[at..end]))
+            }
+        } else if which == "tests[" {
+            end = script.find_from("\n", at) ?? script.len()
+            out.skipped.push(squash(script[at..end]))
+        } else {
+            let close = close_paren(script, at + which.len() - 1) ?? script.len()
+            end = close
+            let inner = if close > at + which.len() { script[at + which.len()..close - 1].clone() } else { "" }
+            if which == "pm.expect(" {
+                end = chain_end(script, close)
+                let found: Option<Check> = if flow { .None } else { expectation(split_args(inner)[0], squash(script[close..end]).replace(" .", "."), names) }
+                match found {
+                    .Some(c) => out.checks.push(c)
+                    .None => out.skipped.push(squash(script[at..end]))
+                }
+            } else if which == "client.assert(" {
+                let found: Option<Check> = if flow { .None } else { comparison(split_args(inner)[0], names) }
+                match found {
+                    .Some(c) => out.checks.push(c)
+                    .None => out.skipped.push(squash(script[at..end]))
+                }
+            } else {
+                let args = split_args(inner)
+                let found = if flow || args.len() != 2 { Option<Var>.None } else { capture_of(args[0], args[1], names) }
+                match found {
+                    .Some(v) => out.captures.push(v)
+                    .None => out.skipped.push(squash(script[at..end]))
+                }
+            }
+        }
+        i = std.num.max(end, at + 1)
+    }
+    if out.checks.is_empty() && out.captures.is_empty() && out.skipped.is_empty() && !script.trim().is_empty() {
+        out.skipped.push("script without assertions")
+    }
+    out
+}
+
+priv fn capture_of(name: str, value: str, names: Vec<str>) -> Option<Var> {
+    let plain: str = std.json.decode(literal(name) ?? return .None) ?? return .None
+    .Some(Var { name: plain, value: subject_of(value, names) ?? return .None })
+}

@@ -1,0 +1,73 @@
+/// A small local API with known answers (`bloodreq demo`). The example collection, the tests and
+/// the README's benchmark all run against it, so none of them needs the internet.
+namespace bloodreq
+
+@derive(std.Json)
+priv struct Login { user: str = "", password: str = "" }
+
+@derive(std.Json)
+priv struct NewItem { name: str = "", qty: i64 = 0 }
+
+@derive(std.Json)
+priv struct GraphqlCall { query: str = "" }
+
+priv fn json_reply(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/json")
+}
+
+pub layer Demo: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 1)?
+        b.add(.Get, "/users/{id}", 2)?
+        b.add(.Post, "/login", 3)?
+        b.add(.Post, "/items", 4)?
+        b.add(.Get, "/me", 5)?
+        b.add(.Get, "/status/{code}", 6)?
+        b.add(.Post, "/echo", 7)?
+        b.add(.Put, "/echo", 11)?
+        b.add(.Post, "/graphql", 8)?
+        b.add(.Get, "/redirect", 9)?
+        b.add(.Delete, "/items/{id}", 10)?
+        b.add(.Head, "/", 12)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(_) { return json_reply(404, r#"{"error":"not found"}"#) }
+        match req.route_id {
+            1 | 12 => json_reply(200, r#"{"service":"bloodreq demo","ok":true}"#)
+            2 => {
+                let id = std.num.parse_u64(req.param(0) ?? "") ?? return json_reply(400, r#"{"error":"id must be a number"}"#)
+                if id == 0 || id > 100 { return json_reply(404, r#"{"error":"no such user"}"#) }
+                json_reply(200, "{\"id\":$id,\"name\":\"User $id\",\"tags\":[\"demo\",\"local\"],\"address\":{\"city\":\"Valencia\"}}")
+            }
+            3 => {
+                let body: Login = std.json.decode_bytes(req.body_bytes()) ?? Login {}
+                if body.user != "ada" || body.password != "engine" { return json_reply(401, r#"{"error":"bad credentials"}"#) }
+                json_reply(200, r#"{"token":"demo-token-42","expires":3600}"#)
+            }
+            4 => {
+                let body: NewItem = std.json.decode_bytes(req.body_bytes()) ?? return json_reply(422, r#"{"error":"expected name and qty"}"#)
+                json_reply(201, "{\"id\":7,\"name\":${std.json.encode(body.name)},\"qty\":${body.qty}}")
+            }
+            5 => {
+                if req.bearer() != .Some("demo-token-42") { return json_reply(401, r#"{"error":"missing or bad token"}"#) }
+                json_reply(200, r#"{"user":"ada","roles":["admin","author"]}"#)
+            }
+            6 => {
+                let code = std.num.parse_u64(req.param(0) ?? "") ?? 0
+                if code < 200 || code > 599 { return json_reply(400, r#"{"error":"status must be 200 to 599"}"#) }
+                json_reply(code.to_u16(), "{\"status\":$code}")
+            }
+            7 | 11 => {
+                let kind = req.header("Content-Type") ?? "application/octet-stream"
+                http.Response.bytes(200, req.body_bytes().to_vec()).with_content_type(kind)
+            }
+            8 => {
+                let call: GraphqlCall = std.json.decode_bytes(req.body_bytes()) ?? return json_reply(400, r#"{"errors":[{"message":"bad request"}]}"#)
+                json_reply(200, "{\"data\":{\"user\":{\"id\":\"1\",\"name\":\"Ada\"}},\"extensions\":{\"queryLength\":${call.query.len()}}}")
+            }
+            9 => http.Response.empty(302).with_header("Location", "/users/1")
+            _ => http.Response.no_content()
+        }
+    }
+}

@@ -1,0 +1,67 @@
+{
+  "info": {
+    "name": "Demo shop",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [{ "key": "host", "value": "http://localhost:8766" }],
+  "item": [
+    {
+      "name": "Log in",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('logged in', function () {",
+              "  pm.response.to.have.status(200);",
+              "});",
+              "const json = pm.response.json();",
+              "pm.environment.set('token', json.token);"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "url": "{{host}}/login",
+        "body": {
+          "mode": "raw",
+          "raw": "{ \"user\": \"ada\", \"password\": \"engine\" }",
+          "options": { "raw": { "language": "json" } }
+        }
+      }
+    },
+    {
+      "name": "Account",
+      "auth": { "type": "bearer", "bearer": [{ "key": "token", "value": "{{token}}", "type": "string" }] },
+      "item": [
+        {
+          "name": "Who am I",
+          "event": [{ "listen": "test", "script": { "exec": ["pm.test('is ada', () => {", "  pm.expect(pm.response.json().user).to.eql('ada');", "});"] } }],
+          "request": { "method": "GET", "url": "{{host}}/me" }
+        },
+        {
+          "name": "Get user",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{host}}/users/:id",
+              "host": ["{{host}}"],
+              "path": ["users", ":id"],
+              "variable": [{ "key": "id", "value": "7" }]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Current user (GraphQL)",
+      "request": {
+        "method": "POST",
+        "url": "{{host}}/graphql",
+        "body": { "mode": "graphql", "graphql": { "query": "query User($id: ID!) { user(id: $id) { name } }", "variables": "{ \"id\": 1 }" } }
+      }
+    }
+  ]
+}

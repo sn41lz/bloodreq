@@ -1,0 +1,58 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: 0.0.23
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            host: linux-x86_64
+          - os: macos-15
+            host: macos-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood
+        env:
+          ARCHIVE: blood-${{ env.BLOOD_VERSION }}-${{ matrix.host }}.tar.gz
+        run: |
+          set -eu
+          base="https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -O "$base/$ARCHIVE" -O "$base/SHA256SUMS.txt"
+          grep "  $ARCHIVE\$" SHA256SUMS.txt > archive.sha256
+          shasum -a 256 -c archive.sha256
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$ARCHIVE" -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+
+      - run: blood --version
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood lint
+      - run: blood test --timeout 60
+      - run: blood build --release -o bloodreq
+
+      - name: Run the example collections
+        run: |
+          ./bloodreq demo --port 8766 &
+          demo=$!
+          sleep 1
+          ./bloodreq run examples/api.http
+          ./bloodreq run examples/shop.postman_collection.json
+          ./bloodreq bench http://localhost:8766/ -n 2000 -c 8
+          kill "$demo"
